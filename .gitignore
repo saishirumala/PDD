@@ -27,7 +27,11 @@ Thumbs.db
 .vscode/
 *.swp
 *.db
+*.db-wal
+*.db-shm
 backend/*.db
+backend/*.db-wal
+backend/*.db-shm
 *.exe
 .expo/
 mobile/.expo/

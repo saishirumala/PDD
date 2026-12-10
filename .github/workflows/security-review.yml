@@ -1,0 +1,151 @@
+name: Backend Security Review (SAST, DAST, Dependencies & Reports)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: read
+
+jobs:
+  security-assessment:
+    name: Automated Security Assessment & Excel Reports
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Backend Technology Stack
+        id: detect
+        run: |
+          if [ -f "backend/requirements.txt" ] || [ -f "requirements.txt" ]; then
+            echo "stack=python" >> "$GITHUB_OUTPUT"
+            echo "Detected Python backend"
+          elif [ -f "backend/package.json" ] || [ -f "package.json" ]; then
+            echo "stack=nodejs" >> "$GITHUB_OUTPUT"
+            echo "Detected Node.js backend"
+          elif [ -f "pom.xml" ] || [ -f "build.gradle" ]; then
+            echo "stack=java" >> "$GITHUB_OUTPUT"
+            echo "Detected Java backend"
+          elif [ -f "go.mod" ]; then
+            echo "stack=go" >> "$GITHUB_OUTPUT"
+            echo "Detected Go backend"
+          else
+            echo "stack=generic" >> "$GITHUB_OUTPUT"
+            echo "Detected generic backend"
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Backend & Assessment Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f "backend/requirements.txt" ]; then
+            pip install -r backend/requirements.txt
+          fi
+          pip install openpyxl httpx semgrep pip-audit
+
+      - name: Install Frontend Dependencies (for npm audit)
+        if: hashFiles('frontend/package.json') != ''
+        run: |
+          cd frontend
+          npm ci || npm install
+
+      - name: Run Semgrep SAST Scan
+        continue-on-error: true
+        run: |
+          mkdir -p "Vulnerability Test Results/raw"
+          semgrep scan --config auto --json --output "Vulnerability Test Results/raw/semgrep.json" backend/ || true
+
+      - name: Run Trivy Vulnerability & Misconfiguration Scan
+        uses: aquasecurity/trivy-action@0.28.0
+        continue-on-error: true
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'json'
+          output: 'Vulnerability Test Results/raw/trivy.json'
+
+      - name: Run Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Dependency Review (Pull Requests)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+        continue-on-error: true
+
+      - name: Run Python pip-audit Scan
+        continue-on-error: true
+        run: |
+          mkdir -p "Vulnerability Test Results/raw"
+          if [ -f "backend/requirements.txt" ]; then
+            pip-audit -r backend/requirements.txt --format json -o "Vulnerability Test Results/raw/pip-audit.json" || true
+          fi
+
+      - name: Start Backend Server & Run Non-Destructive DAST + Report Generator
+        env:
+          DATABASE_URL: "sqlite:///./ci_security.db"
+          SECRET_KEY: "ci_ephemeral_secret_key_for_security_assessment_only_12345"
+          AI_PROVIDER: "mock"
+          AI_API_KEY: ""
+        run: |
+          set -e
+          if [ -f "backend/app/main.py" ]; then
+            (cd backend && python -m uvicorn app.main:app --host 127.0.0.1 --port 8000) &
+            SERVER_PID=$!
+            for i in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:8000/ > /dev/null; then
+                echo "Backend is ready."
+                break
+              fi
+              sleep 1
+            done
+          fi
+
+          set +e
+          python security/run_security_assessment.py --url http://127.0.0.1:8000 --fail-on-critical
+          EXIT_CODE=$?
+
+          if [ -n "${SERVER_PID:-}" ]; then
+            kill "$SERVER_PID" || true
+          fi
+          exit $EXIT_CODE
+
+      - name: Upload Security Assessment & Excel Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Security-Vulnerability-Test-Results
+          path: |
+            Vulnerability Test Results/
+            Test Results/Excel/Security_Findings_Report.xlsx
+            Test Results/Excel/Security_Endpoint_Inventory.xlsx
+
+      - name: Publish Security Executive Summary
+        if: always()
+        run: |
+          if [ -f "Vulnerability Test Results/executive-summary.md" ]; then
+            cat "Vulnerability Test Results/executive-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "Vulnerability Test Results/dependency-report.md" ]; then
+            cat "Vulnerability Test Results/dependency-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

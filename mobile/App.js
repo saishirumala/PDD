@@ -9,26 +9,34 @@ import {
   Image,
   ActivityIndicator,
   Alert,
-  SafeAreaView,
   StatusBar,
   Platform,
   RefreshControl,
-  Dimensions,
   NativeModules
 } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as ImagePicker from 'expo-image-picker';
 import axios from 'axios';
 
-const { width } = Dimensions.get('window');
+// Automatically detect host IP from Expo Metro bundler or use tunnel API URL when running over a tunnel
+const FALLBACK_API_URL = 'https://trace-ctrl-mysql-strikes.trycloudflare.com/api';
 
-// Automatically detect host IP from Expo Metro bundler so it works on any Wi-Fi
+const isTunnelHost = (host) =>
+  /\.(trycloudflare\.com|exp\.direct|ngrok\.io|ngrok-free\.app|loca\.lt)$/i.test(host || '');
+
 const getApiBaseUrl = () => {
+  if (process.env.EXPO_PUBLIC_API_URL) {
+    return process.env.EXPO_PUBLIC_API_URL;
+  }
   try {
     const scriptURL = NativeModules?.SourceCode?.scriptURL;
     if (scriptURL) {
       const address = scriptURL.split('://')[1]?.split('/')[0];
       const host = address?.split(':')[0];
+      if (isTunnelHost(host)) {
+        return FALLBACK_API_URL;
+      }
       if (host && host !== 'localhost' && host !== '127.0.0.1') {
         return `http://${host}:8000/api`;
       }
@@ -38,14 +46,13 @@ const getApiBaseUrl = () => {
 };
 
 const API_URL = getApiBaseUrl();
-const FALLBACK_API_URL = 'https://fever-situations-dozen-consultancy.trycloudflare.com/api';
 
 const api = axios.create({
   baseURL: API_URL,
-  timeout: 30000,
+  timeout: 45000,
 });
 
-// Attach JWT token automatically and ensure baseURL uses current host IP
+// Attach JWT token automatically and ensure baseURL uses current host
 api.interceptors.request.use(async (config) => {
   try {
     const dynamicBase = getApiBaseUrl();
@@ -59,6 +66,34 @@ api.interceptors.request.use(async (config) => {
   } catch (e) {}
   return config;
 });
+
+const LOADING_STEPS = [
+  'Uploading your food photograph...',
+  'AI identifying ingredients on your plate...',
+  'Estimating serving sizes and calories...',
+  'Calibrating micronutrient densities...',
+  'Formulating personalized dietary insights...',
+];
+
+const resolveImageUploadMeta = (asset) => {
+  const uri = asset.uri;
+  let mimeType = (asset.mimeType || '').toLowerCase();
+  let filename = asset.fileName || uri.split('/').pop() || 'meal.jpg';
+
+  // Ensure supported mimeType and file extension for backend validate_image
+  if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mimeType)) {
+    if (/\.png$/i.test(filename)) mimeType = 'image/png';
+    else if (/\.webp$/i.test(filename)) mimeType = 'image/webp';
+    else mimeType = 'image/jpeg';
+  }
+
+  if (!/\.(jpg|jpeg|png|webp)$/i.test(filename)) {
+    const ext = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+    filename = `${filename.replace(/[^a-zA-Z0-9_-]/g, '') || 'meal'}.${ext}`;
+  }
+
+  return { uri, filename, mimeType };
+};
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -79,25 +114,61 @@ export default function App() {
 
   // Dashboard states
   const [todayData, setTodayData] = useState(null);
+  const [summaryData, setSummaryData] = useState(null);
   const [waterData, setWaterData] = useState(null);
+  const [customWater, setCustomWater] = useState('');
+  const [waterLoading, setWaterLoading] = useState(false);
+  const [showWaterLogs, setShowWaterLogs] = useState(false);
   const [dashboardLoading, setDashboardLoading] = useState(false);
 
   // Analyze states
   const [selectedImage, setSelectedImage] = useState(null);
   const [mealDescription, setMealDescription] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
-  const [analyzedMeal, setAnalyzedMeal] = useState(null);
+  const [loadingStep, setLoadingStep] = useState(0);
+  const [analyzeError, setAnalyzeError] = useState(null);
+  const [selectedMealReport, setSelectedMealReport] = useState(null);
+  const [deletingMealId, setDeletingMealId] = useState(null);
 
   // History states
   const [mealsHistory, setMealsHistory] = useState([]);
+  const [historySearch, setHistorySearch] = useState('');
   const [historyLoading, setHistoryLoading] = useState(false);
 
   // Profile goals state
+  const [profileName, setProfileName] = useState('');
   const [calorieGoal, setCalorieGoal] = useState('2000');
   const [proteinGoal, setProteinGoal] = useState('150');
   const [carbsGoal, setCarbsGoal] = useState('225');
   const [fatGoal, setFatGoal] = useState('65');
+  const [fiberGoal, setFiberGoal] = useState('30');
   const [savingProfile, setSavingProfile] = useState(false);
+
+  const syncProfileForm = (u) => {
+    if (!u) return;
+    setProfileName(u.name || '');
+    setCalorieGoal(String(u.calorie_goal ?? 2000));
+    setProteinGoal(String(u.protein_goal ?? 150));
+    setCarbsGoal(String(u.carbs_goal ?? 225));
+    setFatGoal(String(u.fat_goal ?? 65));
+    setFiberGoal(String(u.fiber_goal ?? 30));
+  };
+
+  // Cycle loading messages during meal analysis
+  useEffect(() => {
+    let interval;
+    if (analyzing) {
+      setLoadingStep(0);
+      interval = setInterval(() => {
+        setLoadingStep((prev) => (prev < LOADING_STEPS.length - 1 ? prev + 1 : prev));
+      }, 2500);
+    } else {
+      setLoadingStep(0);
+    }
+    return () => {
+      if (interval) clearInterval(interval);
+    };
+  }, [analyzing]);
 
   // 1. Initial Auth Check on App startup
   useEffect(() => {
@@ -108,12 +179,8 @@ export default function App() {
           try {
             const res = await api.get('/auth/me');
             setUser(res.data);
-            setCalorieGoal(String(res.data.calorie_goal || 2000));
-            setProteinGoal(String(res.data.protein_goal || 150));
-            setCarbsGoal(String(res.data.carbs_goal || 225));
-            setFatGoal(String(res.data.fat_goal || 65));
+            syncProfileForm(res.data);
           } catch (err) {
-            // Token expired or invalid
             await AsyncStorage.removeItem('token');
             setUser(null);
           }
@@ -132,11 +199,13 @@ export default function App() {
     if (!user) return;
     setDashboardLoading(true);
     try {
-      const [todayRes, waterRes] = await Promise.all([
+      const [todayRes, summaryRes, waterRes] = await Promise.all([
         api.get('/dashboard/today').catch(() => null),
-        api.get('/water/today').catch(() => null)
+        api.get('/dashboard/summary').catch(() => null),
+        api.get('/water/today').catch(() => null),
       ]);
       if (todayRes?.data) setTodayData(todayRes.data);
+      if (summaryRes?.data) setSummaryData(summaryRes.data);
       if (waterRes?.data) setWaterData(waterRes.data);
     } catch (err) {
       console.log('Dashboard fetch error', err);
@@ -172,17 +241,16 @@ export default function App() {
         setAuthError('Passwords do not match.');
         return;
       }
-
       setAuthSubmitting(true);
       try {
         const res = await api.post('/auth/reset-password', {
           email: cleanEmail,
-          new_password: password
+          new_password: password,
         });
-        setAuthSuccess(res.data?.message || 'Password updated! You can now log in.');
+        setAuthSuccess(res.data?.detail || 'Password reset successfully! You can now sign in.');
+        setAuthMode('signin');
         setPassword('');
         setConfirmPassword('');
-        setTimeout(() => setAuthMode('signin'), 2000);
       } catch (err) {
         const detail = err.response?.data?.detail;
         setAuthError(typeof detail === 'string' ? detail : 'Failed to reset password. Please verify the email.');
@@ -218,14 +286,13 @@ export default function App() {
         await api.post('/auth/register', {
           name: name.trim(),
           email: cleanEmail,
-          password
+          password,
         });
       }
 
-      // Login
       const loginRes = await api.post('/auth/login', {
         email: cleanEmail,
-        password
+        password,
       });
 
       const token = loginRes.data.access_token;
@@ -233,10 +300,7 @@ export default function App() {
 
       const meRes = await api.get('/auth/me');
       setUser(meRes.data);
-      setCalorieGoal(String(meRes.data.calorie_goal || 2000));
-      setProteinGoal(String(meRes.data.protein_goal || 150));
-      setCarbsGoal(String(meRes.data.carbs_goal || 225));
-      setFatGoal(String(meRes.data.fat_goal || 65));
+      syncProfileForm(meRes.data);
       setActiveTab('dashboard');
     } catch (err) {
       const detail = err.response?.data?.detail;
@@ -256,33 +320,55 @@ export default function App() {
     await AsyncStorage.removeItem('token');
     setUser(null);
     setTodayData(null);
+    setSummaryData(null);
     setWaterData(null);
-    setAnalyzedMeal(null);
+    setSelectedMealReport(null);
+    setMealsHistory([]);
     setAuthMode('signin');
   };
 
-  // 4. Water Logging Handler
+  // 4. Water Logging Handlers
   const handleLogWater = async (amount) => {
+    const ml = parseInt(amount, 10);
+    if (isNaN(ml) || ml <= 0 || ml > 5000) {
+      Alert.alert('Invalid Amount', 'Please enter a water amount between 1 and 5000 ml.');
+      return;
+    }
+    setWaterLoading(true);
     try {
-      await api.post('/water', { amount_ml: amount });
+      await api.post('/water', { amount_ml: ml });
       const res = await api.get('/water/today');
       setWaterData(res.data);
+      setCustomWater('');
     } catch (err) {
       Alert.alert('Error', 'Failed to log water.');
+    } finally {
+      setWaterLoading(false);
     }
   };
 
-  // 5. Image Picker Handlers
+  const handleDeleteWaterLog = async (logId) => {
+    try {
+      await api.delete(`/water/${logId}`);
+      const res = await api.get('/water/today');
+      setWaterData(res.data);
+    } catch (err) {
+      Alert.alert('Error', 'Failed to delete water entry.');
+    }
+  };
+
+  // 5. Image Picker Handlers (compressed quality 0.5 for fast reliable uploads)
   const handleTakePhoto = async () => {
+    setAnalyzeError(null);
     const { status } = await ImagePicker.requestCameraPermissionsAsync();
     if (status !== 'granted') {
       Alert.alert('Camera Permission', 'Please enable camera access to take food photos.');
       return;
     }
     const result = await ImagePicker.launchCameraAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      mediaTypes: ['images'],
       allowsEditing: true,
-      quality: 0.8,
+      quality: 0.5,
     });
     if (!result.canceled && result.assets && result.assets.length > 0) {
       setSelectedImage(result.assets[0]);
@@ -290,70 +376,138 @@ export default function App() {
   };
 
   const handlePickFromGallery = async () => {
+    setAnalyzeError(null);
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (status !== 'granted') {
       Alert.alert('Gallery Permission', 'Please enable gallery access to choose food photos.');
       return;
     }
     const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
+      mediaTypes: ['images'],
       allowsEditing: true,
-      quality: 0.8,
+      quality: 0.5,
     });
     if (!result.canceled && result.assets && result.assets.length > 0) {
       setSelectedImage(result.assets[0]);
     }
   };
 
-  // 6. Meal Analysis Handler
+  // 6. Meal Analysis Handler using native fetch() for reliable React Native multipart uploads
   const handleAnalyzeMeal = async () => {
+    setAnalyzeError(null);
     if (!selectedImage && !mealDescription.trim()) {
-      Alert.alert('Missing Input', 'Please snap/select a photo or enter a meal description.');
+      setAnalyzeError('Please capture/select a photo or enter a meal description.');
       return;
     }
 
     setAnalyzing(true);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
+
     try {
       const formData = new FormData();
       if (mealDescription.trim()) {
         formData.append('description', mealDescription.trim());
       }
       if (selectedImage) {
-        const uri = selectedImage.uri;
-        const filename = uri.split('/').pop() || 'meal.jpg';
-        const match = /\.(\w+)$/.exec(filename);
-        const type = match ? `image/${match[1]}` : 'image/jpeg';
-
+        const { uri, filename, mimeType } = resolveImageUploadMeta(selectedImage);
         formData.append('image', {
           uri: Platform.OS === 'android' ? uri : uri.replace('file://', ''),
           name: filename,
-          type: type,
+          type: mimeType,
         });
       }
 
-      const res = await api.post('/analyze', formData, {
-        headers: {
-          'Content-Type': 'multipart/form-data',
-        },
+      const token = await AsyncStorage.getItem('token');
+      const targetUrl = `${getApiBaseUrl()}/analyze`;
+      const headers = {};
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const response = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: formData,
+        signal: controller.signal,
       });
 
-      setAnalyzedMeal(res.data);
+      const responseText = await response.text();
+      let data = null;
+      try {
+        data = responseText ? JSON.parse(responseText) : null;
+      } catch (parseErr) {
+        data = null;
+      }
+
+      if (!response.ok) {
+        const detail = data?.detail || `Server error (${response.status})`;
+        throw new Error(typeof detail === 'string' ? detail : 'AI food analysis failed.');
+      }
+
+      setSelectedMealReport(data);
       setSelectedImage(null);
       setMealDescription('');
       fetchDashboardData();
+      if (activeTab === 'history') {
+        fetchHistory(historySearch);
+      }
     } catch (err) {
-      const detail = err.response?.data?.detail;
-      Alert.alert('Analysis Failed', typeof detail === 'string' ? detail : 'AI food analysis could not be completed.');
+      const msg =
+        err.name === 'AbortError'
+          ? 'Analysis timed out. Please try a shorter description or smaller photo.'
+          : err.message || 'AI food analysis could not be completed.';
+      setAnalyzeError(msg);
+      Alert.alert('Analysis Failed', msg);
     } finally {
+      clearTimeout(timeoutId);
       setAnalyzing(false);
     }
   };
 
-  // 7. Fetch History
-  const fetchHistory = async () => {
+  // 7. Open or Delete Meal Report
+  const handleOpenMealReport = async (meal) => {
+    setSelectedMealReport(meal);
+    try {
+      const res = await api.get(`/meals/${meal.id}`);
+      if (res?.data) setSelectedMealReport(res.data);
+    } catch (err) {
+      // Keep local meal object if offline fetch fails
+    }
+  };
+
+  const handleDeleteMeal = (mealId) => {
+    Alert.alert(
+      'Delete Meal',
+      'Are you sure you want to delete this meal record?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            setDeletingMealId(mealId);
+            try {
+              await api.delete(`/meals/${mealId}`);
+              setSelectedMealReport(null);
+              setMealsHistory((prev) => prev.filter((m) => m.id !== mealId));
+              fetchDashboardData();
+            } catch (err) {
+              Alert.alert('Error', 'Failed to delete meal record.');
+            } finally {
+              setDeletingMealId(null);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // 8. Fetch History (supports server-side search like HistoryPage.tsx)
+  const fetchHistory = async (searchText = historySearch) => {
     setHistoryLoading(true);
     try {
-      const res = await api.get('/meals');
+      const res = await api.get(`/meals?search=${encodeURIComponent(searchText || '')}`);
       setMealsHistory(res.data || []);
     } catch (err) {
       console.log('History fetch error', err);
@@ -363,696 +517,1074 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (activeTab === 'history') {
-      fetchHistory();
+    if (activeTab === 'history' && user) {
+      const timer = setTimeout(() => {
+        fetchHistory(historySearch);
+      }, 250);
+      return () => clearTimeout(timer);
     }
-  }, [activeTab]);
+  }, [activeTab, historySearch, user]);
 
-  // 8. Profile Goals Save
+  // 9. Profile Goals Save
   const handleSaveProfile = async () => {
+    const cVal = parseInt(calorieGoal, 10);
+    const pVal = parseFloat(proteinGoal);
+    const cbVal = parseFloat(carbsGoal);
+    const fVal = parseFloat(fatGoal);
+    const fbVal = parseFloat(fiberGoal);
+
+    if (!profileName.trim()) {
+      Alert.alert('Validation Error', 'Name cannot be blank.');
+      return;
+    }
+    if (isNaN(cVal) || cVal < 500 || cVal > 10000) {
+      Alert.alert('Validation Error', 'Daily calorie target must be between 500 and 10,000 kcal.');
+      return;
+    }
+
     setSavingProfile(true);
     try {
       const res = await api.put('/profile', {
-        calorie_goal: parseInt(calorieGoal, 10) || 2000,
-        protein_goal: parseFloat(proteinGoal) || 150,
-        carbs_goal: parseFloat(carbsGoal) || 225,
-        fat_goal: parseFloat(fatGoal) || 65,
+        name: profileName.trim(),
+        calorie_goal: cVal,
+        protein_goal: isNaN(pVal) ? 150 : pVal,
+        carbs_goal: isNaN(cbVal) ? 225 : cbVal,
+        fat_goal: isNaN(fVal) ? 65 : fVal,
+        fiber_goal: isNaN(fbVal) ? 30 : fbVal,
       });
       setUser(res.data);
+      syncProfileForm(res.data);
       Alert.alert('Success', 'Profile goals updated successfully!');
       fetchDashboardData();
     } catch (err) {
-      Alert.alert('Error', 'Failed to update profile targets.');
+      const detail = err.response?.data?.detail;
+      Alert.alert('Error', typeof detail === 'string' ? detail : 'Failed to update profile targets.');
     } finally {
       setSavingProfile(false);
     }
   };
 
-  // Initial loading screen
-  if (initialLoading) {
-    return (
-      <View style={styles.centerContainer}>
-        <ActivityIndicator size="large" color="#10b981" />
-        <Text style={styles.loadingText}>Initializing NutriGuide...</Text>
-      </View>
-    );
-  }
+  const renderContent = () => {
+    // -------------------------------------------------------------
+    // LOADING SPLASH SCREEN
+    // -------------------------------------------------------------
+    if (initialLoading) {
+      return (
+        <SafeAreaView style={styles.centerContainer}>
+          <StatusBar barStyle="dark-content" />
+          <ActivityIndicator size="large" color="#10b981" />
+          <Text style={styles.loadingText}>Starting NutriGuide...</Text>
+        </SafeAreaView>
+      );
+    }
 
-  // -------------------------------------------------------------
-  // AUTH SCREEN
-  // -------------------------------------------------------------
-  if (!user) {
-    return (
-      <SafeAreaView style={styles.authContainer}>
-        <StatusBar barStyle="dark-content" />
-        <ScrollView contentContainerStyle={styles.authScroll}>
-          {/* Logo & Header */}
-          <View style={styles.authHeader}>
-            <View style={styles.logoBadge}>
-              <Text style={styles.logoEmoji}>🥗</Text>
-            </View>
-            <Text style={styles.appTitle}>NutriGuide</Text>
-            <Text style={styles.appSubtitle}>
-              {authMode === 'signup'
-                ? 'Create an account to track food & macros'
-                : authMode === 'reset'
-                ? 'Reset your account password'
-                : 'Sign in to access your nutrition dashboard'}
-            </Text>
-          </View>
-
-          {/* Success Banner */}
-          {authSuccess && (
-            <View style={styles.successBanner}>
-              <Text style={styles.successText}>✓ {authSuccess}</Text>
-            </View>
-          )}
-
-          {/* Error Banner */}
-          {authError && (
-            <View style={styles.errorBanner}>
-              <Text style={styles.errorText}>⚠️ {authError}</Text>
-              {authMode === 'signin' && authError.toLowerCase().includes('password') && (
-                <TouchableOpacity
-                  onPress={() => {
-                    setAuthMode('reset');
-                    setAuthError(null);
-                  }}
-                  style={styles.inlineActionBtn}
-                >
-                  <Text style={styles.inlineActionText}>🔑 Reset forgotten password</Text>
-                </TouchableOpacity>
-              )}
-              {authMode === 'signup' && authError.toLowerCase().includes('already exists') && (
-                <TouchableOpacity
-                  onPress={() => {
-                    setAuthMode('signin');
-                    setAuthError(null);
-                  }}
-                  style={styles.inlineActionBtn}
-                >
-                  <Text style={styles.inlineActionText}>👉 Switch to Sign In</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          )}
-
-          {/* Input Fields */}
-          <View style={styles.formCard}>
-            {authMode === 'signup' && (
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Full Name</Text>
-                <TextInput
-                  style={styles.textInput}
-                  placeholder="John Doe"
-                  value={name}
-                  onChangeText={setName}
-                  autoCapitalize="words"
-                />
+    // -------------------------------------------------------------
+    // AUTHENTICATION SCREEN (Sign In / Sign Up / Reset)
+    // -------------------------------------------------------------
+    if (!user) {
+      return (
+        <SafeAreaView style={styles.authContainer}>
+          <StatusBar barStyle="dark-content" />
+          <ScrollView contentContainerStyle={styles.authScroll} keyboardShouldPersistTaps="handled">
+            <View style={styles.authHeader}>
+              <View style={styles.logoBadge}>
+                <Text style={styles.logoEmoji}>🥗</Text>
               </View>
-            )}
-
-            <View style={styles.inputGroup}>
-              <Text style={styles.inputLabel}>Email Address</Text>
-              <TextInput
-                style={styles.textInput}
-                placeholder="name@domain.com"
-                value={email}
-                onChangeText={setEmail}
-                keyboardType="email-address"
-                autoCapitalize="none"
-              />
+              <Text style={styles.appTitle}>
+                {authMode === 'signin'
+                  ? 'Welcome Back'
+                  : authMode === 'signup'
+                  ? 'Join NutriGuide'
+                  : 'Reset Password'}
+              </Text>
+              <Text style={styles.appSubtitle}>
+                {authMode === 'signin'
+                  ? 'Sign in to access your AI nutrition & food dashboard.'
+                  : authMode === 'signup'
+                  ? 'Track your meals and balance daily nutrition with Gemini AI.'
+                  : 'Enter your registered email and set a new password.'}
+              </Text>
             </View>
 
-            <View style={styles.inputGroup}>
-              <View style={styles.labelRow}>
-                <Text style={styles.inputLabel}>
-                  {authMode === 'reset' ? 'New Password' : 'Password'}
-                </Text>
-                {authMode === 'signin' && (
+            {authError && (
+              <View style={styles.errorBanner}>
+                <Text style={styles.errorText}>⚠️ {authError}</Text>
+                {authMode === 'signin' && authError.toLowerCase().includes('password') && (
                   <TouchableOpacity
                     onPress={() => {
                       setAuthMode('reset');
                       setAuthError(null);
                     }}
+                    style={styles.inlineActionBtn}
                   >
-                    <Text style={styles.forgotLink}>Forgot password?</Text>
+                    <Text style={styles.inlineActionText}>Forgot password? Reset Password →</Text>
+                  </TouchableOpacity>
+                )}
+                {authMode === 'signup' && authError.toLowerCase().includes('already exists') && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      setAuthMode('signin');
+                      setAuthError(null);
+                    }}
+                    style={styles.inlineActionBtn}
+                  >
+                    <Text style={styles.inlineActionText}>Switch to Sign In →</Text>
                   </TouchableOpacity>
                 )}
               </View>
-              <View style={styles.passwordRow}>
-                <TextInput
-                  style={[styles.textInput, { flex: 1 }]}
-                  placeholder="••••••••"
-                  secureTextEntry={!showPassword}
-                  value={password}
-                  onChangeText={setPassword}
-                  autoCapitalize="none"
-                />
-                <TouchableOpacity
-                  style={styles.eyeBtn}
-                  onPress={() => setShowPassword(!showPassword)}
-                >
-                  <Text style={styles.eyeText}>{showPassword ? 'Hide' : 'Show'}</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
+            )}
 
-            {(authMode === 'signup' || authMode === 'reset') && (
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>
-                  {authMode === 'reset' ? 'Confirm New Password' : 'Confirm Password'}
-                </Text>
-                <TextInput
-                  style={styles.textInput}
-                  placeholder="••••••••"
-                  secureTextEntry={!showPassword}
-                  value={confirmPassword}
-                  onChangeText={setConfirmPassword}
-                  autoCapitalize="none"
-                />
+            {authSuccess && (
+              <View style={styles.successBanner}>
+                <Text style={styles.successText}>✅ {authSuccess}</Text>
               </View>
             )}
 
-            <TouchableOpacity
-              style={styles.primaryBtn}
-              onPress={handleAuthSubmit}
-              disabled={authSubmitting}
-            >
-              {authSubmitting ? (
-                <ActivityIndicator color="#ffffff" />
-              ) : (
-                <Text style={styles.primaryBtnText}>
-                  {authMode === 'signup'
-                    ? 'Create Account'
-                    : authMode === 'reset'
-                    ? 'Reset Password'
-                    : 'Sign In'}
-                </Text>
+            <View style={styles.formCard}>
+              {authMode === 'signup' && (
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>Full Name</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="e.g. Alex Morgan"
+                    value={name}
+                    onChangeText={setName}
+                    autoCapitalize="words"
+                  />
+                </View>
               )}
-            </TouchableOpacity>
-          </View>
 
-          {/* Switch Modes */}
-          <View style={styles.authFooter}>
-            {authMode === 'reset' ? (
+              <View style={styles.inputGroup}>
+                <Text style={styles.inputLabel}>Email Address</Text>
+                <TextInput
+                  style={styles.textInput}
+                  placeholder="name@example.com"
+                  value={email}
+                  onChangeText={setEmail}
+                  keyboardType="email-address"
+                  autoCapitalize="none"
+                />
+              </View>
+
+              <View style={styles.inputGroup}>
+                <View style={styles.labelRow}>
+                  <Text style={styles.inputLabel}>
+                    {authMode === 'reset' ? 'New Password' : 'Password'}
+                  </Text>
+                  {authMode === 'signin' && (
+                    <TouchableOpacity
+                      onPress={() => {
+                        setAuthMode('reset');
+                        setAuthError(null);
+                      }}
+                    >
+                      <Text style={styles.forgotLink}>Forgot Password?</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                <View style={styles.passwordRow}>
+                  <TextInput
+                    style={[styles.textInput, { flex: 1 }]}
+                    placeholder="••••••••"
+                    value={password}
+                    onChangeText={setPassword}
+                    secureTextEntry={!showPassword}
+                  />
+                  <TouchableOpacity
+                    style={styles.eyeBtn}
+                    onPress={() => setShowPassword(!showPassword)}
+                  >
+                    <Text style={styles.eyeText}>{showPassword ? 'Hide' : 'Show'}</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {(authMode === 'signup' || authMode === 'reset') && (
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>
+                    {authMode === 'reset' ? 'Confirm New Password' : 'Confirm Password'}
+                  </Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="••••••••"
+                    value={confirmPassword}
+                    onChangeText={setConfirmPassword}
+                    secureTextEntry={!showPassword}
+                  />
+                </View>
+              )}
+
               <TouchableOpacity
-                onPress={() => {
-                  setAuthMode('signin');
-                  setAuthError(null);
-                }}
+                style={styles.primaryBtn}
+                onPress={handleAuthSubmit}
+                disabled={authSubmitting}
               >
-                <Text style={styles.footerLink}>← Back to Sign In</Text>
+                {authSubmitting ? (
+                  <ActivityIndicator color="#ffffff" />
+                ) : (
+                  <Text style={styles.primaryBtnText}>
+                    {authMode === 'signin'
+                      ? 'Sign In'
+                      : authMode === 'signup'
+                      ? 'Create Account'
+                      : 'Update Password'}
+                  </Text>
+                )}
               </TouchableOpacity>
-            ) : authMode === 'signup' ? (
-              <View style={styles.footerRow}>
-                <Text style={styles.footerText}>Already have an account? </Text>
+            </View>
+
+            <View style={styles.authFooter}>
+              {authMode === 'reset' ? (
                 <TouchableOpacity
                   onPress={() => {
                     setAuthMode('signin');
                     setAuthError(null);
                   }}
                 >
-                  <Text style={styles.footerLink}>Sign In</Text>
+                  <Text style={styles.footerLink}>← Back to Sign In</Text>
                 </TouchableOpacity>
-              </View>
-            ) : (
-              <View style={styles.footerRow}>
-                <Text style={styles.footerText}>Don't have an account? </Text>
-                <TouchableOpacity
-                  onPress={() => {
-                    setAuthMode('signup');
-                    setAuthError(null);
-                  }}
-                >
-                  <Text style={styles.footerLink}>Sign Up</Text>
-                </TouchableOpacity>
-              </View>
-            )}
-          </View>
-        </ScrollView>
-      </SafeAreaView>
-    );
-  }
-
-  // -------------------------------------------------------------
-  // MEAL REPORT MODAL (After Analyzing)
-  // -------------------------------------------------------------
-  if (analyzedMeal) {
-    const nutrition = analyzedMeal.nutrition || {};
-    const insight = analyzedMeal.insight || {};
-    const score = insight.health_score || 0;
-    const isNonFood = score === 0 && nutrition.calories === 0;
-
-    return (
-      <SafeAreaView style={styles.appContainer}>
-        <StatusBar barStyle="dark-content" />
-        <ScrollView contentContainerStyle={styles.scrollContent}>
-          <View style={styles.reportCard}>
-            <Text style={styles.reportSuper}>Analysis Complete</Text>
-            <Text style={styles.reportTitle}>{analyzedMeal.meal_name}</Text>
-
-            {analyzedMeal.image_url && (
-              <Image
-                source={{ uri: `${API_URL.replace('/api', '')}${analyzedMeal.image_url}` }}
-                style={styles.reportImage}
-                resizeMode="cover"
-              />
-            )}
-
-            {/* Score Badge */}
-            <View style={[styles.scoreBadge, { backgroundColor: isNonFood ? '#f1f5f9' : score >= 80 ? '#ecfdf5' : score >= 50 ? '#fffbeb' : '#fef2f2' }]}>
-              <Text style={[styles.scoreNumber, { color: isNonFood ? '#64748b' : score >= 80 ? '#10b981' : score >= 50 ? '#f59e0b' : '#ef4444' }]}>
-                {isNonFood ? 'Non-Food Item' : `${score} / 100`}
-              </Text>
-              <Text style={styles.scoreSub}>
-                {isNonFood ? 'No nutritional calories assigned' : 'Nutritional Health Score'}
-              </Text>
+              ) : authMode === 'signup' ? (
+                <View style={styles.footerRow}>
+                  <Text style={styles.footerText}>Already have an account? </Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setAuthMode('signin');
+                      setAuthError(null);
+                    }}
+                  >
+                    <Text style={styles.footerLink}>Sign In</Text>
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <View style={styles.footerRow}>
+                  <Text style={styles.footerText}>Don't have an account? </Text>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setAuthMode('signup');
+                      setAuthError(null);
+                    }}
+                  >
+                    <Text style={styles.footerLink}>Sign Up</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
             </View>
+          </ScrollView>
+        </SafeAreaView>
+      );
+    }
 
-            {/* Calories & Macros Grid */}
-            <Text style={styles.sectionHeader}>Macronutrients</Text>
-            <View style={styles.macroGrid}>
-              <View style={styles.macroBox}>
-                <Text style={styles.macroVal}>{nutrition.calories || 0}</Text>
-                <Text style={styles.macroLbl}>Calories</Text>
-              </View>
-              <View style={[styles.macroBox, { borderLeftColor: '#ef4444', borderLeftWidth: 3 }]}>
-                <Text style={styles.macroVal}>{nutrition.protein || 0}g</Text>
-                <Text style={styles.macroLbl}>Protein</Text>
-              </View>
-              <View style={[styles.macroBox, { borderLeftColor: '#f59e0b', borderLeftWidth: 3 }]}>
-                <Text style={styles.macroVal}>{nutrition.carbohydrates || 0}g</Text>
-                <Text style={styles.macroLbl}>Carbs</Text>
-              </View>
-              <View style={[styles.macroBox, { borderLeftColor: '#3b82f6', borderLeftWidth: 3 }]}>
-                <Text style={styles.macroVal}>{nutrition.fat || 0}g</Text>
-                <Text style={styles.macroLbl}>Fat</Text>
-              </View>
-            </View>
+    // -------------------------------------------------------------
+    // FULL MEAL REPORT VIEW (Matches MealReportPage.tsx)
+    // -------------------------------------------------------------
+    if (selectedMealReport) {
+      const meal = selectedMealReport;
+      const nutrition = meal.nutrition || {};
+      const micro = meal.micronutrients || {};
+      const foods = meal.foods || [];
+      const insight = meal.insight || {};
+      const score = insight.health_score || 0;
+      const mealNameLower = (meal.meal_name || '').toLowerCase();
+      const isNonFood =
+        score === 0 ||
+        (nutrition.calories === 0 &&
+          nutrition.protein === 0 &&
+          nutrition.carbohydrates === 0 &&
+          nutrition.fat === 0) ||
+        mealNameLower.includes('non-food') ||
+        mealNameLower.includes('unrecognized') ||
+        mealNameLower.includes('not a food');
 
-            {/* AI Insights & Summary */}
-            {insight.summary && (
-              <View style={styles.insightBox}>
-                <Text style={styles.insightTitle}>💡 AI Nutritionist Summary</Text>
-                <Text style={styles.insightText}>{insight.summary}</Text>
-              </View>
-            )}
+      const baseHost = getApiBaseUrl().replace('/api', '');
+      const imageUri = meal.image_url
+        ? meal.image_url.startsWith('http')
+          ? meal.image_url
+          : `${baseHost}${meal.image_url}`
+        : null;
 
-            {insight.recommendations && insight.recommendations.length > 0 && (
-              <View style={styles.recsBox}>
-                <Text style={styles.recsTitle}>Recommendations</Text>
-                {insight.recommendations.map((rec, i) => (
-                  <Text key={i} style={styles.recItem}>• {rec}</Text>
-                ))}
-              </View>
-            )}
-
+      return (
+        <SafeAreaView style={styles.appContainer}>
+          <StatusBar barStyle="dark-content" />
+          <View style={styles.reportTopBar}>
             <TouchableOpacity
-              style={styles.primaryBtn}
-              onPress={() => {
-                setAnalyzedMeal(null);
-                setActiveTab('dashboard');
-              }}
+              style={styles.backBtn}
+              onPress={() => setSelectedMealReport(null)}
             >
-              <Text style={styles.primaryBtnText}>✓ Save & View in Dashboard</Text>
+              <Text style={styles.backBtnText}>← Back</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.deleteOutlineBtn}
+              onPress={() => handleDeleteMeal(meal.id)}
+              disabled={deletingMealId === meal.id}
+            >
+              <Text style={styles.deleteOutlineText}>
+                {deletingMealId === meal.id ? 'Deleting...' : '🗑️ Delete'}
+              </Text>
             </TouchableOpacity>
           </View>
-        </ScrollView>
-      </SafeAreaView>
-    );
-  }
 
-  // -------------------------------------------------------------
-  // MAIN APP SCREEN (Dashboard / Analyze / History / Profile)
-  // -------------------------------------------------------------
-  return (
-    <SafeAreaView style={styles.appContainer}>
-      <StatusBar barStyle="dark-content" />
+          <ScrollView contentContainerStyle={styles.scrollContent}>
+            <View style={styles.reportCard}>
+              <Text style={styles.reportSuper}>Nutrition Report</Text>
+              <Text style={styles.reportTitle}>{meal.meal_name}</Text>
+              {meal.description ? (
+                <Text style={styles.reportDesc}>{meal.description}</Text>
+              ) : null}
 
-      {/* Top Header */}
-      <View style={styles.appHeader}>
-        <View>
-          <Text style={styles.welcomeSuper}>Welcome back,</Text>
-          <Text style={styles.welcomeName}>{user.name || 'Eater'} 👋</Text>
-        </View>
-        <TouchableOpacity style={styles.avatarBtn} onPress={() => setActiveTab('profile')}>
-          <Text style={styles.avatarText}>{(user.name || 'U').charAt(0).toUpperCase()}</Text>
-        </TouchableOpacity>
-      </View>
+              {imageUri && (
+                <Image
+                  source={{ uri: imageUri }}
+                  style={styles.reportImage}
+                  resizeMode="cover"
+                />
+              )}
 
-      {/* Main Tab Content */}
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={() => {
-            setRefreshing(true);
-            fetchDashboardData();
-          }} />
-        }
-      >
-        {/* ----------------- DASHBOARD TAB ----------------- */}
-        {activeTab === 'dashboard' && (
-          <View style={styles.tabContent}>
-            {/* Calories Card */}
-            <View style={styles.card}>
-              <Text style={styles.cardSuper}>TODAY'S CALORIES</Text>
-              <View style={styles.calorieRow}>
-                <Text style={styles.calorieCurrent}>
-                  {todayData?.today?.calories || 0}
-                </Text>
-                <Text style={styles.calorieGoal}>
-                  / {todayData?.today?.calorie_goal || 2000} kcal
-                </Text>
-              </View>
-              {/* Progress Bar */}
-              <View style={styles.progressBarBg}>
-                <View
+              {/* Score Badge */}
+              <View
+                style={[
+                  styles.scoreBadge,
+                  {
+                    backgroundColor: isNonFood
+                      ? '#f1f5f9'
+                      : score >= 80
+                      ? '#ecfdf5'
+                      : score >= 50
+                      ? '#fffbeb'
+                      : '#fef2f2',
+                  },
+                ]}
+              >
+                <Text
                   style={[
-                    styles.progressBarFill,
+                    styles.scoreNumber,
                     {
-                      width: `${Math.min(
-                        100,
-                        Math.round(
-                          ((todayData?.today?.calories || 0) /
-                            (todayData?.today?.calorie_goal || 2000)) *
-                            100
-                        )
-                      )}%`,
+                      color: isNonFood
+                        ? '#64748b'
+                        : score >= 80
+                        ? '#10b981'
+                        : score >= 50
+                        ? '#f59e0b'
+                        : '#ef4444',
                     },
                   ]}
-                />
-              </View>
-            </View>
-
-            {/* Macros Row */}
-            <View style={styles.card}>
-              <Text style={styles.cardSuper}>TARGET MACRONUTRIENTS</Text>
-              <View style={styles.macroPillRow}>
-                <View style={styles.macroPill}>
-                  <Text style={[styles.macroPillName, { color: '#ef4444' }]}>Protein</Text>
-                  <Text style={styles.macroPillVal}>{todayData?.today?.protein || 0}g</Text>
-                  <Text style={styles.macroPillTarget}>of {todayData?.today?.protein_goal || 150}g</Text>
-                </View>
-                <View style={styles.macroPill}>
-                  <Text style={[styles.macroPillName, { color: '#f59e0b' }]}>Carbs</Text>
-                  <Text style={styles.macroPillVal}>{todayData?.today?.carbohydrates || 0}g</Text>
-                  <Text style={styles.macroPillTarget}>of {todayData?.today?.carbs_goal || 225}g</Text>
-                </View>
-                <View style={styles.macroPill}>
-                  <Text style={[styles.macroPillName, { color: '#3b82f6' }]}>Fat</Text>
-                  <Text style={styles.macroPillVal}>{todayData?.today?.fat || 0}g</Text>
-                  <Text style={styles.macroPillTarget}>of {todayData?.today?.fat_goal || 65}g</Text>
-                </View>
-                <View style={styles.macroPill}>
-                  <Text style={[styles.macroPillName, { color: '#10b981' }]}>Fiber</Text>
-                  <Text style={styles.macroPillVal}>{todayData?.today?.fiber || 0}g</Text>
-                  <Text style={styles.macroPillTarget}>of {todayData?.today?.fiber_goal || 30}g</Text>
-                </View>
-              </View>
-            </View>
-
-            {/* Water Tracker Card */}
-            <View style={styles.card}>
-              <View style={styles.waterHeader}>
-                <Text style={styles.cardSuper}>💧 HYDRATION TRACKER</Text>
-                <Text style={styles.waterCount}>
-                  {waterData?.total_ml || 0} / 2000 ml
+                >
+                  {isNonFood ? 'Non-Food Item' : `${score} / 100`}
+                </Text>
+                <Text style={styles.scoreSub}>
+                  {isNonFood ? 'No nutritional calories assigned' : 'Nutritional Health Score'}
                 </Text>
               </View>
-              <View style={styles.waterBtnRow}>
-                <TouchableOpacity style={styles.waterBtn} onPress={() => handleLogWater(250)}>
-                  <Text style={styles.waterBtnText}>+250 ml</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.waterBtn} onPress={() => handleLogWater(500)}>
-                  <Text style={styles.waterBtnText}>+500 ml</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.waterBtn} onPress={() => handleLogWater(750)}>
-                  <Text style={styles.waterBtnText}>+750 ml</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
 
-            {/* Quick Action Banner */}
-            <TouchableOpacity
-              style={styles.analyzeBanner}
-              onPress={() => setActiveTab('analyze')}
-            >
-              <Text style={styles.bannerEmoji}>📸</Text>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.bannerTitle}>Analyze a New Plate</Text>
-                <Text style={styles.bannerSub}>Snap a food photo to detect calories & macros</Text>
+              {/* Macronutrients Grid */}
+              <Text style={styles.sectionHeader}>Macronutrients</Text>
+              <View style={styles.macroGrid}>
+                <View style={styles.macroBox}>
+                  <Text style={styles.macroVal}>{nutrition.calories || 0}</Text>
+                  <Text style={styles.macroLbl}>Calories</Text>
+                </View>
+                <View style={[styles.macroBox, { borderLeftColor: '#ef4444', borderLeftWidth: 3 }]}>
+                  <Text style={styles.macroVal}>{nutrition.protein || 0}g</Text>
+                  <Text style={styles.macroLbl}>Protein</Text>
+                </View>
+                <View style={[styles.macroBox, { borderLeftColor: '#f59e0b', borderLeftWidth: 3 }]}>
+                  <Text style={styles.macroVal}>{nutrition.carbohydrates || 0}g</Text>
+                  <Text style={styles.macroLbl}>Carbs</Text>
+                </View>
+                <View style={[styles.macroBox, { borderLeftColor: '#3b82f6', borderLeftWidth: 3 }]}>
+                  <Text style={styles.macroVal}>{nutrition.fat || 0}g</Text>
+                  <Text style={styles.macroLbl}>Fat</Text>
+                </View>
               </View>
-              <Text style={styles.bannerArrow}>→</Text>
-            </TouchableOpacity>
 
-            {/* Recent Meals Section */}
-            <View style={styles.recentSection}>
-              <Text style={styles.sectionTitle}>Today's Logged Plates</Text>
-              {todayData?.meals && todayData.meals.length > 0 ? (
-                todayData.meals.map((meal) => (
-                  <View key={meal.id} style={styles.mealCard}>
-                    <View style={styles.mealLeft}>
-                      <Text style={styles.mealIcon}>🍽️</Text>
-                      <View>
-                        <Text style={styles.mealName}>{meal.meal_name}</Text>
-                        <Text style={styles.mealSub}>{meal.nutrition?.protein || 0}g Protein • {meal.nutrition?.carbohydrates || 0}g Carbs</Text>
+              {/* Fiber, Sugar, Sodium */}
+              <View style={styles.macroGrid}>
+                <View style={[styles.macroBox, { borderLeftColor: '#10b981', borderLeftWidth: 3 }]}>
+                  <Text style={styles.macroVal}>{nutrition.fiber || 0}g</Text>
+                  <Text style={styles.macroLbl}>Fiber</Text>
+                </View>
+                <View style={styles.macroBox}>
+                  <Text style={styles.macroVal}>{nutrition.sugar || 0}g</Text>
+                  <Text style={styles.macroLbl}>Sugar</Text>
+                </View>
+                <View style={styles.macroBox}>
+                  <Text style={styles.macroVal}>{nutrition.sodium || 0}mg</Text>
+                  <Text style={styles.macroLbl}>Sodium</Text>
+                </View>
+              </View>
+
+              {/* Detected Food Items */}
+              {foods.length > 0 && (
+                <View style={{ marginBottom: 16 }}>
+                  <Text style={styles.sectionHeader}>Detected Food Items ({foods.length})</Text>
+                  {foods.map((food, idx) => (
+                    <View key={food.id || idx} style={styles.foodRow}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.foodName}>{food.name}</Text>
+                        <Text style={styles.foodQty}>
+                          {food.estimated_quantity} • P: {food.protein}g • C: {food.carbohydrates}g • F: {food.fat}g
+                        </Text>
                       </View>
+                      <Text style={styles.foodCal}>{food.calories} kcal</Text>
                     </View>
-                    <Text style={styles.mealCalories}>{meal.nutrition?.calories || 0} kcal</Text>
-                  </View>
-                ))
-              ) : (
-                <View style={styles.emptyCard}>
-                  <Text style={styles.emptyText}>No plates logged yet today. Snap a photo to start!</Text>
-                </View>
-              )}
-            </View>
-          </View>
-        )}
-
-        {/* ----------------- ANALYZE TAB ----------------- */}
-        {activeTab === 'analyze' && (
-          <View style={styles.tabContent}>
-            <View style={styles.card}>
-              <Text style={styles.analyzeHeaderTitle}>AI Food Scanner</Text>
-              <Text style={styles.analyzeHeaderSub}>
-                Take a photo or choose an image of your meal to calculate instant calories and nutrients.
-              </Text>
-
-              {/* Photo Preview or Select Buttons */}
-              {selectedImage ? (
-                <View style={styles.previewContainer}>
-                  <Image source={{ uri: selectedImage.uri }} style={styles.previewImage} />
-                  <TouchableOpacity
-                    style={styles.changePhotoBtn}
-                    onPress={() => setSelectedImage(null)}
-                  >
-                    <Text style={styles.changePhotoText}>✕ Remove Photo</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <View style={styles.photoActionRow}>
-                  <TouchableOpacity style={styles.photoBtn} onPress={handleTakePhoto}>
-                    <Text style={styles.photoBtnIcon}>📷</Text>
-                    <Text style={styles.photoBtnText}>Take Photo</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.photoBtn} onPress={handlePickFromGallery}>
-                    <Text style={styles.photoBtnIcon}>🖼️</Text>
-                    <Text style={styles.photoBtnText}>Pick Gallery</Text>
-                  </TouchableOpacity>
+                  ))}
                 </View>
               )}
 
-              {/* Description Input */}
-              <View style={[styles.inputGroup, { marginTop: 16 }]}>
-                <Text style={styles.inputLabel}>Meal Description (Optional)</Text>
-                <TextInput
-                  style={[styles.textInput, { height: 75, textAlignVertical: 'top' }]}
-                  placeholder="e.g. 2 South Indian dosas with sambar and coconut chutney"
-                  value={mealDescription}
-                  onChangeText={setMealDescription}
-                  multiline
-                />
-              </View>
-
-              <TouchableOpacity
-                style={[styles.primaryBtn, { marginTop: 12 }]}
-                onPress={handleAnalyzeMeal}
-                disabled={analyzing}
-              >
-                {analyzing ? (
-                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                    <ActivityIndicator color="#ffffff" style={{ marginRight: 8 }} />
-                    <Text style={styles.primaryBtnText}>Analyzing with Gemini AI...</Text>
-                  </View>
-                ) : (
-                  <Text style={styles.primaryBtnText}>✨ Analyze Plate with AI</Text>
-                )}
-              </TouchableOpacity>
-            </View>
-          </View>
-        )}
-
-        {/* ----------------- HISTORY TAB ----------------- */}
-        {activeTab === 'history' && (
-          <View style={styles.tabContent}>
-            <Text style={styles.sectionTitle}>Meal History Logs</Text>
-            {historyLoading ? (
-              <ActivityIndicator color="#10b981" style={{ marginVertical: 20 }} />
-            ) : mealsHistory.length > 0 ? (
-              mealsHistory.map((meal) => (
-                <View key={meal.id} style={styles.historyCard}>
-                  <View style={styles.historyTopRow}>
-                    <Text style={styles.historyName}>{meal.meal_name}</Text>
-                    <Text style={styles.historyCalories}>{meal.nutrition?.calories || 0} kcal</Text>
-                  </View>
-                  <Text style={styles.historyDate}>
-                    {new Date(meal.created_at).toLocaleDateString([], {
-                      weekday: 'short',
-                      month: 'short',
-                      day: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </Text>
-                  <View style={styles.historyMacrosRow}>
-                    <Text style={styles.historyMacro}>P: {meal.nutrition?.protein || 0}g</Text>
-                    <Text style={styles.historyMacro}>C: {meal.nutrition?.carbohydrates || 0}g</Text>
-                    <Text style={styles.historyMacro}>F: {meal.nutrition?.fat || 0}g</Text>
-                    <Text style={styles.historyScore}>
-                      {meal.insight?.health_score ? `Score: ${meal.insight.health_score}` : 'Non-Food'}
-                    </Text>
+              {/* Micronutrients */}
+              {Object.keys(micro).length > 0 && (
+                <View style={{ marginBottom: 16 }}>
+                  <Text style={styles.sectionHeader}>Micronutrients</Text>
+                  <View style={styles.microGrid}>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.iron || 0}mg</Text>
+                      <Text style={styles.microLbl}>Iron</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.calcium || 0}mg</Text>
+                      <Text style={styles.microLbl}>Calcium</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.magnesium || 0}mg</Text>
+                      <Text style={styles.microLbl}>Magnesium</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.potassium || 0}mg</Text>
+                      <Text style={styles.microLbl}>Potassium</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.vitamin_a || 0}µg</Text>
+                      <Text style={styles.microLbl}>Vit A</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.vitamin_c || 0}mg</Text>
+                      <Text style={styles.microLbl}>Vit C</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.vitamin_d || 0}µg</Text>
+                      <Text style={styles.microLbl}>Vit D</Text>
+                    </View>
+                    <View style={styles.microBox}>
+                      <Text style={styles.microVal}>{micro.vitamin_b12 || 0}µg</Text>
+                      <Text style={styles.microLbl}>Vit B12</Text>
+                    </View>
                   </View>
                 </View>
-              ))
-            ) : (
-              <View style={styles.emptyCard}>
-                <Text style={styles.emptyText}>No meal records found in your log history.</Text>
-              </View>
-            )}
-          </View>
-        )}
+              )}
 
-        {/* ----------------- PROFILE TAB ----------------- */}
-        {activeTab === 'profile' && (
-          <View style={styles.tabContent}>
-            <View style={styles.card}>
-              <Text style={styles.sectionTitle}>Daily Nutrition Targets</Text>
-              <Text style={styles.analyzeHeaderSub}>
-                Set your daily calorie and macronutrient goals to calculate your daily progress.
-              </Text>
+              {/* AI Insights & Summary */}
+              {insight.summary && (
+                <View style={styles.insightBox}>
+                  <Text style={styles.insightTitle}>💡 AI Nutritionist Summary</Text>
+                  <Text style={styles.insightText}>{insight.summary}</Text>
+                </View>
+              )}
 
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Daily Calorie Goal (kcal)</Text>
-                <TextInput
-                  style={styles.textInput}
-                  value={calorieGoal}
-                  onChangeText={setCalorieGoal}
-                  keyboardType="numeric"
-                />
-              </View>
-
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Target Protein (grams)</Text>
-                <TextInput
-                  style={styles.textInput}
-                  value={proteinGoal}
-                  onChangeText={setProteinGoal}
-                  keyboardType="numeric"
-                />
-              </View>
-
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Target Carbohydrates (grams)</Text>
-                <TextInput
-                  style={styles.textInput}
-                  value={carbsGoal}
-                  onChangeText={setCarbsGoal}
-                  keyboardType="numeric"
-                />
-              </View>
-
-              <View style={styles.inputGroup}>
-                <Text style={styles.inputLabel}>Target Fat (grams)</Text>
-                <TextInput
-                  style={styles.textInput}
-                  value={fatGoal}
-                  onChangeText={setFatGoal}
-                  keyboardType="numeric"
-                />
-              </View>
+              {insight.recommendations && insight.recommendations.length > 0 && (
+                <View style={styles.recsBox}>
+                  <Text style={styles.recsTitle}>Recommendations</Text>
+                  {insight.recommendations.map((rec, i) => (
+                    <Text key={i} style={styles.recItem}>• {rec}</Text>
+                  ))}
+                </View>
+              )}
 
               <TouchableOpacity
                 style={styles.primaryBtn}
-                onPress={handleSaveProfile}
-                disabled={savingProfile}
+                onPress={() => {
+                  setSelectedMealReport(null);
+                  setActiveTab('dashboard');
+                }}
               >
-                {savingProfile ? (
-                  <ActivityIndicator color="#ffffff" />
-                ) : (
-                  <Text style={styles.primaryBtnText}>Save Targets</Text>
-                )}
+                <Text style={styles.primaryBtnText}>✓ Done & View Dashboard</Text>
               </TouchableOpacity>
             </View>
+          </ScrollView>
+        </SafeAreaView>
+      );
+    }
 
-            {/* Account Details & Logout */}
-            <View style={styles.card}>
-              <Text style={styles.inputLabel}>Account Signed In</Text>
-              <Text style={styles.accountEmail}>{user.email}</Text>
+    // -------------------------------------------------------------
+    // COMPUTED DASHBOARD HELPERS
+    // -------------------------------------------------------------
+    const todayStats = todayData?.today || {};
+    const calCurrent = todayStats.calories || 0;
+    const calGoal = todayStats.calorie_goal || user?.calorie_goal || 2000;
+    const calPct = Math.min(100, Math.round((calCurrent / calGoal) * 100));
 
-              <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout}>
-                <Text style={styles.logoutText}>Log Out of NutriGuide</Text>
-              </TouchableOpacity>
-            </View>
+    const weeklyChart = summaryData?.weekly_chart || [];
+    const maxWeeklyCal = Math.max(
+      calGoal,
+      ...weeklyChart.map((d) => d.calories || 0),
+      1
+    );
+
+    const waterTotal = waterData?.total_ml || 0;
+    const waterGoal = waterData?.goal_ml || 2000;
+    const waterPct = Math.min(100, Math.round((waterTotal / waterGoal) * 100));
+
+    // -------------------------------------------------------------
+    // MAIN APP SCREEN (Dashboard / Analyze / History / Profile)
+    // -------------------------------------------------------------
+    return (
+      <SafeAreaView style={styles.appContainer}>
+        <StatusBar barStyle="dark-content" />
+
+        {/* Top Header */}
+        <View style={styles.appHeader}>
+          <View>
+            <Text style={styles.welcomeSuper}>NutriGuide AI • Welcome back,</Text>
+            <Text style={styles.welcomeName}>{user.name || 'Eater'} 👋</Text>
           </View>
-        )}
-      </ScrollView>
+          <TouchableOpacity style={styles.avatarBtn} onPress={() => setActiveTab('profile')}>
+            <Text style={styles.avatarText}>{(user.name || 'U').charAt(0).toUpperCase()}</Text>
+          </TouchableOpacity>
+        </View>
 
-      {/* ----------------- BOTTOM TAB BAR ----------------- */}
-      <View style={styles.tabBar}>
-        <TouchableOpacity
-          style={[styles.tabItem, activeTab === 'dashboard' && styles.tabItemActive]}
-          onPress={() => setActiveTab('dashboard')}
+        {/* Main Tab Content */}
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          refreshControl={
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => {
+                setRefreshing(true);
+                fetchDashboardData();
+                if (activeTab === 'history') fetchHistory(historySearch);
+              }}
+            />
+          }
         >
-          <Text style={styles.tabIcon}>📊</Text>
-          <Text style={[styles.tabLabel, activeTab === 'dashboard' && styles.tabLabelActive]}>
-            Dashboard
-          </Text>
-        </TouchableOpacity>
+          {/* ----------------- DASHBOARD TAB ----------------- */}
+          {activeTab === 'dashboard' && (
+            <View style={styles.tabContent}>
+              {/* Calories + Summary Stats */}
+              <View style={styles.card}>
+                <View style={styles.rowBetween}>
+                  <Text style={styles.cardSuper}>TODAY'S CALORIES</Text>
+                  <Text style={styles.badgeText}>{calPct}% of goal</Text>
+                </View>
+                <View style={styles.calorieRow}>
+                  <Text style={styles.calorieCurrent}>{calCurrent}</Text>
+                  <Text style={styles.calorieGoal}>/ {calGoal} kcal</Text>
+                </View>
+                <View style={styles.progressBarBg}>
+                  <View style={[styles.progressBarFill, { width: `${calPct}%` }]} />
+                </View>
 
-        <TouchableOpacity
-          style={[styles.tabItem, activeTab === 'analyze' && styles.tabItemActive]}
-          onPress={() => setActiveTab('analyze')}
-        >
-          <Text style={styles.tabIcon}>📷</Text>
-          <Text style={[styles.tabLabel, activeTab === 'analyze' && styles.tabLabelActive]}>
-            Analyze
-          </Text>
-        </TouchableOpacity>
+                {/* Quick Summary Pills (Matches DashboardPage.tsx) */}
+                <View style={styles.kpiRow}>
+                  <View style={styles.kpiBox}>
+                    <Text style={styles.kpiValue}>
+                      {todayData?.average_health_score ? `${todayData.average_health_score}` : '--'}
+                    </Text>
+                    <Text style={styles.kpiLabel}>Avg Health Score</Text>
+                  </View>
+                  <View style={styles.kpiBox}>
+                    <Text style={styles.kpiValue}>{todayData?.meals_count ?? 0}</Text>
+                    <Text style={styles.kpiLabel}>Meals Today</Text>
+                  </View>
+                  <View style={styles.kpiBox}>
+                    <Text style={styles.kpiValue}>{Math.max(0, calGoal - calCurrent)}</Text>
+                    <Text style={styles.kpiLabel}>kcal Remaining</Text>
+                  </View>
+                </View>
+              </View>
 
-        <TouchableOpacity
-          style={[styles.tabItem, activeTab === 'history' && styles.tabItemActive]}
-          onPress={() => setActiveTab('history')}
-        >
-          <Text style={styles.tabIcon}>📜</Text>
-          <Text style={[styles.tabLabel, activeTab === 'history' && styles.tabLabelActive]}>
-            History
-          </Text>
-        </TouchableOpacity>
+              {/* Macros Row with Progress */}
+              <View style={styles.card}>
+                <Text style={styles.cardSuper}>TARGET MACRONUTRIENTS</Text>
+                <View style={styles.macroPillRow}>
+                  {[
+                    {
+                      label: 'Protein',
+                      val: todayStats.protein || 0,
+                      goal: todayStats.protein_goal || 150,
+                      color: '#ef4444',
+                    },
+                    {
+                      label: 'Carbs',
+                      val: todayStats.carbohydrates || 0,
+                      goal: todayStats.carbs_goal || 225,
+                      color: '#f59e0b',
+                    },
+                    {
+                      label: 'Fat',
+                      val: todayStats.fat || 0,
+                      goal: todayStats.fat_goal || 65,
+                      color: '#3b82f6',
+                    },
+                    {
+                      label: 'Fiber',
+                      val: todayStats.fiber || 0,
+                      goal: todayStats.fiber_goal || 30,
+                      color: '#10b981',
+                    },
+                  ].map((m) => {
+                    const pct = Math.min(100, Math.round((m.val / (m.goal || 1)) * 100));
+                    return (
+                      <View key={m.label} style={styles.macroPill}>
+                        <Text style={[styles.macroPillName, { color: m.color }]}>{m.label}</Text>
+                        <Text style={styles.macroPillVal}>{m.val}g</Text>
+                        <Text style={styles.macroPillTarget}>of {m.goal}g</Text>
+                        <View style={styles.miniBarBg}>
+                          <View
+                            style={[
+                              styles.miniBarFill,
+                              { width: `${pct}%`, backgroundColor: m.color },
+                            ]}
+                          />
+                        </View>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
 
-        <TouchableOpacity
-          style={[styles.tabItem, activeTab === 'profile' && styles.tabItemActive]}
-          onPress={() => setActiveTab('profile')}
-        >
-          <Text style={styles.tabIcon}>👤</Text>
-          <Text style={[styles.tabLabel, activeTab === 'profile' && styles.tabLabelActive]}>
-            Profile
-          </Text>
-        </TouchableOpacity>
-      </View>
-    </SafeAreaView>
-  );
+              {/* Weekly Calories Trend Chart */}
+              {weeklyChart.length > 0 && (
+                <View style={styles.card}>
+                  <View style={styles.rowBetween}>
+                    <Text style={styles.cardSuper}>WEEKLY CALORIES TREND</Text>
+                    <Text style={styles.chartSubText}>
+                      {summaryData?.total_meals || 0} meals (7d)
+                    </Text>
+                  </View>
+                  <View style={styles.chartRow}>
+                    {weeklyChart.map((item, idx) => {
+                      const heightPct = Math.max(
+                        6,
+                        Math.round(((item.calories || 0) / maxWeeklyCal) * 100)
+                      );
+                      const isToday = idx === weeklyChart.length - 1;
+                      return (
+                        <View key={item.day} style={styles.chartCol}>
+                          <Text style={styles.chartVal}>
+                            {item.calories > 0 ? item.calories : ''}
+                          </Text>
+                          <View style={styles.chartBarTrack}>
+                            <View
+                              style={[
+                                styles.chartBarFill,
+                                {
+                                  height: `${heightPct}%`,
+                                  backgroundColor: isToday ? '#10b981' : '#94a3b8',
+                                },
+                              ]}
+                            />
+                          </View>
+                          <Text style={[styles.chartDay, isToday && { color: '#10b981' }]}>
+                            {item.day}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              )}
+
+              {/* Water Tracker Card (with Custom Input + Logs) */}
+              <View style={styles.card}>
+                <View style={styles.waterHeader}>
+                  <Text style={styles.cardSuper}>💧 HYDRATION TRACKER</Text>
+                  <Text style={styles.waterCount}>
+                    {waterTotal} / {waterGoal} ml
+                  </Text>
+                </View>
+                <View style={[styles.progressBarBg, { marginBottom: 12 }]}>
+                  <View
+                    style={[
+                      styles.progressBarFill,
+                      { width: `${waterPct}%`, backgroundColor: '#0284c7' },
+                    ]}
+                  />
+                </View>
+                <View style={styles.waterBtnRow}>
+                  {[250, 500, 750].map((amt) => (
+                    <TouchableOpacity
+                      key={amt}
+                      style={styles.waterBtn}
+                      onPress={() => handleLogWater(amt)}
+                      disabled={waterLoading}
+                    >
+                      <Text style={styles.waterBtnText}>+{amt} ml</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+
+                <View style={styles.customWaterRow}>
+                  <TextInput
+                    style={styles.customWaterInput}
+                    placeholder="Custom ml (e.g. 350)"
+                    value={customWater}
+                    onChangeText={setCustomWater}
+                    keyboardType="numeric"
+                  />
+                  <TouchableOpacity
+                    style={styles.customWaterBtn}
+                    onPress={() => handleLogWater(customWater)}
+                    disabled={waterLoading || !customWater.trim()}
+                  >
+                    <Text style={styles.customWaterBtnText}>Add</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {waterData?.logs && waterData.logs.length > 0 && (
+                  <View style={{ marginTop: 10 }}>
+                    <TouchableOpacity onPress={() => setShowWaterLogs(!showWaterLogs)}>
+                      <Text style={styles.waterToggleText}>
+                        {showWaterLogs
+                          ? 'Hide today’s hydration logs ▲'
+                          : `View today’s logs (${waterData.logs.length}) ▼`}
+                      </Text>
+                    </TouchableOpacity>
+                    {showWaterLogs &&
+                      waterData.logs.map((log) => (
+                        <View key={log.id} style={styles.waterLogRow}>
+                          <Text style={styles.waterLogText}>
+                            💧 {log.amount_ml} ml •{' '}
+                            {new Date(log.logged_at).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </Text>
+                          <TouchableOpacity onPress={() => handleDeleteWaterLog(log.id)}>
+                            <Text style={styles.waterDeleteText}>Delete</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ))}
+                  </View>
+                )}
+              </View>
+
+              {/* Quick Action Banner */}
+              <TouchableOpacity
+                style={styles.analyzeBanner}
+                onPress={() => setActiveTab('analyze')}
+              >
+                <Text style={styles.bannerEmoji}>📸</Text>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.bannerTitle}>Analyze a New Plate</Text>
+                  <Text style={styles.bannerSub}>
+                    Snap a food photo or describe your meal for AI macros
+                  </Text>
+                </View>
+                <Text style={styles.bannerArrow}>→</Text>
+              </TouchableOpacity>
+
+              {/* Recent Meals Section */}
+              <View style={styles.recentSection}>
+                <Text style={styles.sectionTitle}>Today's Logged Plates</Text>
+                {todayData?.meals && todayData.meals.length > 0 ? (
+                  todayData.meals.map((meal) => (
+                    <TouchableOpacity
+                      key={meal.id}
+                      style={styles.mealCard}
+                      onPress={() => handleOpenMealReport(meal)}
+                    >
+                      <View style={styles.mealLeft}>
+                        <Text style={styles.mealIcon}>🍽️</Text>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.mealName}>{meal.meal_name}</Text>
+                          <Text style={styles.mealSub}>
+                            {meal.nutrition?.protein || 0}g Protein •{' '}
+                            {meal.nutrition?.carbohydrates || 0}g Carbs • Tap for report
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={styles.mealCalories}>
+                        {meal.nutrition?.calories || 0} kcal
+                      </Text>
+                    </TouchableOpacity>
+                  ))
+                ) : (
+                  <View style={styles.emptyCard}>
+                    <Text style={styles.emptyText}>
+                      No plates logged yet today. Snap a photo to start!
+                    </Text>
+                  </View>
+                )}
+              </View>
+            </View>
+          )}
+
+          {/* ----------------- ANALYZE TAB ----------------- */}
+          {activeTab === 'analyze' && (
+            <View style={styles.tabContent}>
+              <View style={styles.card}>
+                <Text style={styles.analyzeHeaderTitle}>AI Food Scanner</Text>
+                <Text style={styles.analyzeHeaderSub}>
+                  Take a photo, pick from gallery, or type your meal to calculate instant calories,
+                  macros, micronutrients, and health insights.
+                </Text>
+
+                {analyzeError && (
+                  <View style={[styles.errorBanner, { marginTop: 12, marginBottom: 0 }]}>
+                    <Text style={styles.errorText}>⚠️ {analyzeError}</Text>
+                  </View>
+                )}
+
+                {selectedImage ? (
+                  <View style={styles.previewContainer}>
+                    <Image source={{ uri: selectedImage.uri }} style={styles.previewImage} />
+                    <TouchableOpacity
+                      style={styles.changePhotoBtn}
+                      onPress={() => setSelectedImage(null)}
+                    >
+                      <Text style={styles.changePhotoText}>✕ Remove Photo</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <View style={styles.photoActionRow}>
+                    <TouchableOpacity style={styles.photoBtn} onPress={handleTakePhoto}>
+                      <Text style={styles.photoBtnIcon}>📷</Text>
+                      <Text style={styles.photoBtnText}>Take Photo</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.photoBtn} onPress={handlePickFromGallery}>
+                      <Text style={styles.photoBtnIcon}>🖼️</Text>
+                      <Text style={styles.photoBtnText}>Pick Gallery</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                <View style={[styles.inputGroup, { marginTop: 16 }]}>
+                  <Text style={styles.inputLabel}>Meal Description (Optional)</Text>
+                  <TextInput
+                    style={[styles.textInput, { height: 80, textAlignVertical: 'top' }]}
+                    placeholder="e.g. 2 South Indian dosas with sambar and coconut chutney"
+                    value={mealDescription}
+                    onChangeText={setMealDescription}
+                    multiline
+                  />
+                </View>
+
+                <TouchableOpacity
+                  style={[styles.primaryBtn, { marginTop: 12 }]}
+                  onPress={handleAnalyzeMeal}
+                  disabled={analyzing}
+                >
+                  {analyzing ? (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10 }}>
+                      <ActivityIndicator color="#ffffff" style={{ marginRight: 8 }} />
+                      <Text style={styles.primaryBtnText}>{LOADING_STEPS[loadingStep]}</Text>
+                    </View>
+                  ) : (
+                    <Text style={styles.primaryBtnText}>✨ Analyze Plate with AI</Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+
+          {/* ----------------- HISTORY TAB ----------------- */}
+          {activeTab === 'history' && (
+            <View style={styles.tabContent}>
+              <Text style={styles.sectionTitle}>Meal History Logs</Text>
+
+              <TextInput
+                style={styles.searchInput}
+                placeholder="🔍 Search by meal name or ingredients..."
+                value={historySearch}
+                onChangeText={setHistorySearch}
+              />
+
+              {historyLoading ? (
+                <ActivityIndicator color="#10b981" style={{ marginVertical: 20 }} />
+              ) : mealsHistory.length > 0 ? (
+                mealsHistory.map((meal) => (
+                  <TouchableOpacity
+                    key={meal.id}
+                    style={styles.historyCard}
+                    onPress={() => handleOpenMealReport(meal)}
+                  >
+                    <View style={styles.historyTopRow}>
+                      <Text style={styles.historyName}>{meal.meal_name}</Text>
+                      <Text style={styles.historyCalories}>
+                        {meal.nutrition?.calories || 0} kcal
+                      </Text>
+                    </View>
+                    <Text style={styles.historyDate}>
+                      {new Date(meal.created_at).toLocaleDateString([], {
+                        weekday: 'short',
+                        month: 'short',
+                        day: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </Text>
+                    <View style={styles.historyMacrosRow}>
+                      <Text style={styles.historyMacro}>P: {meal.nutrition?.protein || 0}g</Text>
+                      <Text style={styles.historyMacro}>
+                        C: {meal.nutrition?.carbohydrates || 0}g
+                      </Text>
+                      <Text style={styles.historyMacro}>F: {meal.nutrition?.fat || 0}g</Text>
+                      <Text style={styles.historyScore}>
+                        {meal.insight?.health_score
+                          ? `Score: ${meal.insight.health_score}`
+                          : 'Non-Food'}
+                      </Text>
+                      <TouchableOpacity
+                        onPress={() => handleDeleteMeal(meal.id)}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Text style={styles.historyDelete}>Delete</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </TouchableOpacity>
+                ))
+              ) : (
+                <View style={styles.emptyCard}>
+                  <Text style={styles.emptyText}>
+                    {historySearch.trim()
+                      ? `No meals matching "${historySearch}".`
+                      : 'No meal records found in your log history.'}
+                  </Text>
+                </View>
+              )}
+            </View>
+          )}
+
+          {/* ----------------- PROFILE TAB ----------------- */}
+          {activeTab === 'profile' && (
+            <View style={styles.tabContent}>
+              <View style={styles.card}>
+                <Text style={styles.sectionTitle}>Profile & Daily Nutrition Targets</Text>
+                <Text style={styles.analyzeHeaderSub}>
+                  Customize your name, daily calorie intake goal, and macronutrient targets.
+                </Text>
+
+                <View style={[styles.inputGroup, { marginTop: 12 }]}>
+                  <Text style={styles.inputLabel}>Full Name</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={profileName}
+                    onChangeText={setProfileName}
+                    autoCapitalize="words"
+                  />
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>Daily Calorie Goal (kcal)</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={calorieGoal}
+                    onChangeText={setCalorieGoal}
+                    keyboardType="numeric"
+                  />
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>Target Protein (grams)</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={proteinGoal}
+                    onChangeText={setProteinGoal}
+                    keyboardType="numeric"
+                  />
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>Target Carbohydrates (grams)</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={carbsGoal}
+                    onChangeText={setCarbsGoal}
+                    keyboardType="numeric"
+                  />
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>Target Fat (grams)</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={fatGoal}
+                    onChangeText={setFatGoal}
+                    keyboardType="numeric"
+                  />
+                </View>
+
+                <View style={styles.inputGroup}>
+                  <Text style={styles.inputLabel}>Target Fiber (grams)</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={fiberGoal}
+                    onChangeText={setFiberGoal}
+                    keyboardType="numeric"
+                  />
+                </View>
+
+                <TouchableOpacity
+                  style={styles.primaryBtn}
+                  onPress={handleSaveProfile}
+                  disabled={savingProfile}
+                >
+                  {savingProfile ? (
+                    <ActivityIndicator color="#ffffff" />
+                  ) : (
+                    <Text style={styles.primaryBtnText}>Save Targets</Text>
+                  )}
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.card}>
+                <Text style={styles.inputLabel}>Account Signed In</Text>
+                <Text style={styles.accountEmail}>{user.email}</Text>
+
+                <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout}>
+                  <Text style={styles.logoutText}>Log Out of NutriGuide</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          )}
+        </ScrollView>
+
+        {/* ----------------- BOTTOM TAB BAR ----------------- */}
+        <View style={styles.tabBar}>
+          <TouchableOpacity
+            style={[styles.tabItem, activeTab === 'dashboard' && styles.tabItemActive]}
+            onPress={() => setActiveTab('dashboard')}
+          >
+            <Text style={styles.tabIcon}>📊</Text>
+            <Text style={[styles.tabLabel, activeTab === 'dashboard' && styles.tabLabelActive]}>
+              Dashboard
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.tabItem, activeTab === 'analyze' && styles.tabItemActive]}
+            onPress={() => setActiveTab('analyze')}
+          >
+            <Text style={styles.tabIcon}>📷</Text>
+            <Text style={[styles.tabLabel, activeTab === 'analyze' && styles.tabLabelActive]}>
+              Analyze
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.tabItem, activeTab === 'history' && styles.tabItemActive]}
+            onPress={() => setActiveTab('history')}
+          >
+            <Text style={styles.tabIcon}>📜</Text>
+            <Text style={[styles.tabLabel, activeTab === 'history' && styles.tabLabelActive]}>
+              History
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.tabItem, activeTab === 'profile' && styles.tabItemActive]}
+            onPress={() => setActiveTab('profile')}
+          >
+            <Text style={styles.tabIcon}>👤</Text>
+            <Text style={[styles.tabLabel, activeTab === 'profile' && styles.tabLabelActive]}>
+              Profile
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    );
+  };
+
+  return <SafeAreaProvider>{renderContent()}</SafeAreaProvider>;
 }
 
 // -------------------------------------------------------------
@@ -1178,7 +1710,7 @@ const styles = StyleSheet.create({
   },
   primaryBtnText: {
     color: '#ffffff',
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '800',
   },
   errorBanner: {
@@ -1282,7 +1814,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 16,
-    paddingBottom: 90,
+    paddingBottom: 95,
   },
   tabContent: {
     gap: 14,
@@ -1298,6 +1830,20 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.03,
     shadowRadius: 8,
     elevation: 2,
+  },
+  rowBetween: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  badgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#10b981',
+    backgroundColor: '#ecfdf5',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 8,
   },
   cardSuper: {
     fontSize: 11,
@@ -1333,10 +1879,34 @@ const styles = StyleSheet.create({
     backgroundColor: '#10b981',
     borderRadius: 5,
   },
+  kpiRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 14,
+  },
+  kpiBox: {
+    flex: 1,
+    backgroundColor: '#f8fafc',
+    borderRadius: 12,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  kpiValue: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#0f172a',
+  },
+  kpiLabel: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#64748b',
+    marginTop: 2,
+  },
   macroPillRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     marginTop: 12,
+    gap: 8,
   },
   macroPill: {
     alignItems: 'center',
@@ -1348,7 +1918,7 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   macroPillVal: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '800',
     color: '#0f172a',
     marginTop: 2,
@@ -1357,12 +1927,66 @@ const styles = StyleSheet.create({
     fontSize: 10,
     color: '#94a3b8',
     marginTop: 1,
+    marginBottom: 4,
+  },
+  miniBarBg: {
+    width: '100%',
+    height: 5,
+    backgroundColor: '#f1f5f9',
+    borderRadius: 3,
+    overflow: 'hidden',
+  },
+  miniBarFill: {
+    height: '100%',
+    borderRadius: 3,
+  },
+  chartSubText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#64748b',
+  },
+  chartRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    height: 110,
+    marginTop: 12,
+    paddingTop: 12,
+  },
+  chartCol: {
+    flex: 1,
+    alignItems: 'center',
+    height: '100%',
+  },
+  chartVal: {
+    fontSize: 9,
+    color: '#64748b',
+    fontWeight: '700',
+    height: 14,
+  },
+  chartBarTrack: {
+    flex: 1,
+    width: 18,
+    backgroundColor: '#f1f5f9',
+    borderRadius: 6,
+    justifyContent: 'flex-end',
+    overflow: 'hidden',
+    marginVertical: 4,
+  },
+  chartBarFill: {
+    width: '100%',
+    borderRadius: 6,
+  },
+  chartDay: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#64748b',
   },
   waterHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 10,
+    marginBottom: 8,
   },
   waterCount: {
     fontSize: 14,
@@ -1384,6 +2008,57 @@ const styles = StyleSheet.create({
     color: '#0284c7',
     fontSize: 12,
     fontWeight: '800',
+  },
+  customWaterRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 10,
+  },
+  customWaterInput: {
+    flex: 1,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 13,
+    color: '#0f172a',
+  },
+  customWaterBtn: {
+    backgroundColor: '#0284c7',
+    borderRadius: 12,
+    paddingHorizontal: 18,
+    justifyContent: 'center',
+  },
+  customWaterBtnText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  waterToggleText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0284c7',
+    marginTop: 4,
+  },
+  waterLogRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+  },
+  waterLogText: {
+    fontSize: 12,
+    color: '#475569',
+    fontWeight: '600',
+  },
+  waterDeleteText: {
+    fontSize: 12,
+    color: '#ef4444',
+    fontWeight: '700',
   },
   analyzeBanner: {
     backgroundColor: '#0f172a',
@@ -1529,7 +2204,41 @@ const styles = StyleSheet.create({
     color: '#ef4444',
   },
 
-  // Report Modal Styles
+  // Report Screen Styles
+  reportTopBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: '#ffffff',
+    borderBottomWidth: 1,
+    borderBottomColor: '#f1f5f9',
+  },
+  backBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    backgroundColor: '#f1f5f9',
+    borderRadius: 10,
+  },
+  backBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  deleteOutlineBtn: {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    backgroundColor: '#fef2f2',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#fecaca',
+  },
+  deleteOutlineText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#ef4444',
+  },
   reportCard: {
     backgroundColor: '#ffffff',
     borderRadius: 24,
@@ -1552,6 +2261,11 @@ const styles = StyleSheet.create({
     fontWeight: '900',
     color: '#0f172a',
     marginTop: 4,
+    marginBottom: 6,
+  },
+  reportDesc: {
+    fontSize: 12,
+    color: '#64748b',
     marginBottom: 12,
   },
   reportImage: {
@@ -1585,7 +2299,7 @@ const styles = StyleSheet.create({
   macroGrid: {
     flexDirection: 'row',
     gap: 8,
-    marginBottom: 16,
+    marginBottom: 10,
   },
   macroBox: {
     flex: 1,
@@ -1600,6 +2314,55 @@ const styles = StyleSheet.create({
     color: '#0f172a',
   },
   macroLbl: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#64748b',
+    marginTop: 2,
+  },
+  foodRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: '#f8fafc',
+    padding: 10,
+    borderRadius: 12,
+    marginBottom: 6,
+  },
+  foodName: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  foodQty: {
+    fontSize: 11,
+    color: '#64748b',
+    marginTop: 2,
+  },
+  foodCal: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#10b981',
+    marginLeft: 8,
+  },
+  microGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  microBox: {
+    width: '23%',
+    backgroundColor: '#f8fafc',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+  },
+  microVal: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#0f172a',
+  },
+  microLbl: {
     fontSize: 10,
     fontWeight: '600',
     color: '#64748b',
@@ -1642,6 +2405,16 @@ const styles = StyleSheet.create({
   },
 
   // History Tab Styles
+  searchInput: {
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    fontSize: 13,
+    color: '#0f172a',
+  },
   historyCard: {
     backgroundColor: '#ffffff',
     borderRadius: 16,
@@ -1675,6 +2448,7 @@ const styles = StyleSheet.create({
   },
   historyMacrosRow: {
     flexDirection: 'row',
+    alignItems: 'center',
     gap: 12,
     borderTopWidth: 1,
     borderTopColor: '#f1f5f9',
@@ -1690,6 +2464,11 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#10b981',
     marginLeft: 'auto',
+  },
+  historyDelete: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#ef4444',
   },
 
   // Profile Tab Styles
