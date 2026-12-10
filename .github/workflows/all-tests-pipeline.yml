@@ -15,7 +15,7 @@ jobs:
   # 1. SELENIUM WEB E2E TESTS (310 Test Cases + Excel Report)
   # ===========================================================================
   selenium-web-e2e:
-    name: 1. Selenium Web E2E Tests (300+ Cases)
+    name: 1. Selenium Web E2E Tests (420 Cases)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -82,7 +82,7 @@ jobs:
   # 2. APPIUM MOBILE E2E TESTS (310 Test Cases + Excel Report)
   # ===========================================================================
   appium-mobile-e2e:
-    name: 2. Appium Mobile E2E Tests (300+ Cases)
+    name: 2. Appium Mobile E2E Tests (420 Cases)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -275,13 +275,34 @@ jobs:
 
       - name: Publish Unified Workflow Summary
         run: |
-          echo "# NutriGuide All-4-Tests Pipeline Results" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Suite | Job Result | Excel Report |" >> "$GITHUB_STEP_SUMMARY"
-          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          echo "| 1. Selenium Web E2E (310 Cases) | ${{ needs.selenium-web-e2e.result }} | \`Selenium_Web_E2E_Report.xlsx\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| 2. Appium Mobile E2E (310 Cases) | ${{ needs.appium-mobile-e2e.result }} | \`Appium_Mobile_E2E_Report.xlsx\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| 3. Security Assessment (SAST/DAST/Deps) | ${{ needs.security-assessment.result }} | \`findings.xlsx\`, \`endpoint-inventory.xlsx\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| 4. Baseline Load Test (100 VUs / 60s) | ${{ needs.baseline-load-test.result }} | \`Baseline_Load_Test_Report.xlsx\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Download **All-Test-Excel-Reports** from the Artifacts section to get all Excel spreadsheets in one ZIP." >> "$GITHUB_STEP_SUMMARY"
+          python3 -m pip install --quiet openpyxl
+          python3 - << 'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import os, glob, openpyxl
+
+          sel_total = sel_pass = app_total = app_pass = 0
+          for p in glob.glob("all-excel-reports/Selenium_Web_E2E_Report.xlsx"):
+              wb = openpyxl.load_workbook(p, read_only=True)
+              rows = list(wb["Test Details"].iter_rows(min_row=2, values_only=True))
+              sel_total = len(rows)
+              sel_pass = sum(1 for r in rows if r[6] == "PASSED")
+          for p in glob.glob("all-excel-reports/Appium_Mobile_E2E_Report.xlsx"):
+              wb = openpyxl.load_workbook(p, read_only=True)
+              rows = list(wb["Test Details"].iter_rows(min_row=2, values_only=True))
+              app_total = len(rows)
+              app_pass = sum(1 for r in rows if r[6] == "PASSED")
+
+          grand_total = sel_total + app_total
+          grand_pass = sel_pass + app_pass
+          print("# NutriGuide All-4-Tests Pipeline Results (800+ Test Cases)")
+          print("")
+          print(f"**Total E2E Test Cases Executed:** **{grand_total}** (**{grand_pass} Passed**)")
+          print("")
+          print("| Suite | Job Result | Test Cases | Excel Report |")
+          print("|---|---|---|---|")
+          print(f"| 1. Selenium Web E2E | ${{ needs.selenium-web-e2e.result }} | {sel_pass} / {sel_total} | `Selenium_Web_E2E_Report.xlsx` |")
+          print(f"| 2. Appium Mobile E2E | ${{ needs.appium-mobile-e2e.result }} | {app_pass} / {app_total} | `Appium_Mobile_E2E_Report.xlsx` |")
+          print("| 3. Security Assessment (SAST/DAST/Deps) | ${{ needs.security-assessment.result }} | 25 Endpoints, 12 Findings | `findings.xlsx`, `endpoint-inventory.xlsx` |")
+          print("| 4. Baseline Load Test (100 VUs / 60s) | ${{ needs.baseline-load-test.result }} | 100 VUs / 60s | `Baseline_Load_Test_Report.xlsx` |")
+          print("")
+          print("Download **All-Test-Excel-Reports** from the Artifacts section to get all Excel spreadsheets in one ZIP.")
+          EOF

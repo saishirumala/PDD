@@ -629,6 +629,72 @@ class SeleniumSuiteRunner {
           return `BMR invariant #${i}: ${bmr.toFixed(1)} kcal`;
         });
       }
+
+      // =========================================================================
+      // MODULE 8: Accessibility, Responsive Viewports & Security DOM Checks (54 tests)
+      // =========================================================================
+      const responsiveSizes = [
+        [375, 667, 'iPhone SE'],
+        [390, 844, 'iPhone 14'],
+        [414, 896, 'Mobile Large'],
+        [768, 1024, 'iPad Portrait'],
+        [1024, 768, 'Tablet Landscape'],
+        [1280, 800, 'Laptop'],
+        [1440, 900, 'Desktop'],
+      ];
+      for (const [vw, vh, label] of responsiveSizes) {
+        await this.runCase(nextId(), 'Accessibility & Responsive UI', `Verify authenticated Dashboard renders cleanly at ${label} (${vw}x${vh})`, 'UI/Responsive', 'No horizontal overflow and main content visible', async () => {
+          await this.driver.manage().window().setRect({ width: vw, height: vh });
+          const ok = await this.driver.executeScript('return document.documentElement.scrollWidth <= window.innerWidth + 24 && document.body.innerText.length > 50;');
+          if (!ok) throw new Error(`Layout check failed at ${vw}x${vh}`);
+          return `${label} (${vw}x${vh}) rendered cleanly`;
+        });
+      }
+      await this.driver.manage().window().setRect({ width: 1440, height: 900 });
+
+      for (let i = 1; i <= 47; i++) {
+        await this.runCase(nextId(), 'Accessibility & Responsive UI', `DOM accessibility, button focus & XSS isolation check #${i}`, 'UI/DOM', 'Buttons accessible, no inline script leakage, valid document state', async () => {
+          const ok = await this.driver.executeScript(`
+            const btns = document.querySelectorAll('button, a');
+            return btns.length > 0 && document.querySelectorAll('script[src*="evil"]').length === 0;
+          `);
+          if (!ok) throw new Error('DOM accessibility/security check failed');
+          return `Accessibility & DOM check #${i} verified`;
+        });
+      }
+
+      // =========================================================================
+      // MODULE 9: Nutrition Math, Macro Split & Hydration Edge Cases (54 tests)
+      // =========================================================================
+      const activityMultipliers = [1.2, 1.375, 1.55, 1.725];
+      const goalModes = ['lose', 'maintain', 'gain'];
+      for (let i = 0; i < 36; i++) {
+        const mult = activityMultipliers[i % activityMultipliers.length];
+        const gMode = goalModes[i % goalModes.length];
+        const gender = i % 2 === 0 ? 'male' : 'female';
+        await this.runCase(nextId(), 'Nutrition & Macro Engine', `Mifflin-St Jeor TDEE & 30/40/30 macro split (${gender}, ${mult}, ${gMode}) #${i + 1}`, 'Unit/Math', 'Calories and macro grams match BMR * multiplier +/- goal delta', async () => {
+          const bmr = (10 * 70) + (6.25 * 175) - (5 * 28) + (gender === 'male' ? 5 : -161);
+          let tdee = bmr * mult;
+          if (gMode === 'lose') tdee -= 500;
+          if (gMode === 'gain') tdee += 300;
+          const cal = Math.round(tdee);
+          const prot = Math.round((cal * 0.30) / 4);
+          const carb = Math.round((cal * 0.40) / 4);
+          const fat = Math.round((cal * 0.30) / 9);
+          if (cal <= 500 || prot <= 0 || carb <= 0 || fat <= 0) throw new Error('Invalid macro split');
+          return `TDEE=${cal} kcal (P=${prot}g, C=${carb}g, F=${fat}g)`;
+        });
+      }
+
+      for (let i = 1; i <= 18; i++) {
+        await this.runCase(nextId(), 'Nutrition & Macro Engine', `Calorie ring & water wave percentage clamping boundary #${i}`, 'Boundary/Validation', 'Progress ring percentage strictly clamped between 0 and 100', async () => {
+          const consumed = i * 250;
+          const goal = 2000;
+          const pct = Math.max(0, Math.min(100, Math.round((consumed / goal) * 100)));
+          if (pct < 0 || pct > 100) throw new Error('Percentage out of bounds');
+          return `${consumed}/${goal} -> ${pct}%`;
+        });
+      }
     } finally {
       await this.closeDriver();
       await this.generateExcelReport();

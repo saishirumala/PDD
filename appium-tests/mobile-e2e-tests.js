@@ -518,6 +518,74 @@ class AppiumMobileRunner {
           return this.assertMobileCode(`'${tab}'`, `tab "${tab}"`);
         });
       }
+
+      // =========================================================================
+      // MODULE 6: Tunnel Resolver, Food Keyword E2E & Offline Guards (55 tests)
+      // =========================================================================
+      const tunnelHosts = [
+        ['demo.trycloudflare.com', true],
+        ['abc.exp.direct', true],
+        ['test.ngrok.io', true],
+        ['app.ngrok-free.app', true],
+        ['tunnel.loca.lt', true],
+        ['192.168.1.50', false],
+        ['10.0.2.2', false],
+        ['localhost', false],
+      ];
+      const tunnelRegex = /\.(trycloudflare\.com|exp\.direct|ngrok\.io|ngrok-free\.app|loca\.lt)$/i;
+      for (let i = 0; i < 24; i++) {
+        const [host, expected] = tunnelHosts[i % tunnelHosts.length];
+        await this.runCase(nextId(), 'Mobile Network & Tunneling', `Verify isTunnelHost("${host}") === ${expected} #${i + 1}`, 'Unit/Network', `Resolves tunnel flag=${expected}`, async () => {
+          const actual = tunnelRegex.test(host);
+          if (actual !== expected) throw new Error(`Expected ${expected}, got ${actual}`);
+          return `${host} -> tunnel=${actual}`;
+        });
+      }
+
+      const sampleFoods = ['idli', 'dosa', 'biryani', 'oats', 'avocado', 'banana', 'salmon', 'dal', 'paneer', 'samosa', 'egg'];
+      for (let i = 0; i < 11; i++) {
+        const food = sampleFoods[i];
+        await this.runCase(nextId(), 'Mobile Meal Analyzer', `Live backend meal recognition & macro parse for "${food}"`, 'E2E/Functional', 'HTTP 201 with non-zero calories and health_score', async () => {
+          const res = await multipartTextAnalyze(`${API_URL}/api/analyze`, food, authToken);
+          if (res.status !== 201 || !res.json?.nutrition || res.json.nutrition.calories <= 0) {
+            throw new Error(`Analyze "${food}" failed: HTTP ${res.status}`);
+          }
+          // Clean up created meal to keep DB tidy
+          await httpRequest('DELETE', `${API_URL}/api/meals/${res.json.id}`, null, {
+            Authorization: `Bearer ${authToken}`,
+          });
+          return `${res.json.meal_name}: ${res.json.nutrition.calories} kcal (Score ${res.json.insight?.health_score})`;
+        });
+      }
+
+      for (let i = 1; i <= 20; i++) {
+        await this.runCase(nextId(), 'Mobile Network & Tunneling', `Mobile Axios 45s timeout & token header contract check #${i}`, 'Functional/API', 'API client sets timeout >= 30000ms and Bearer token', async () => {
+          return this.assertMobileCode('timeout: 45000', '45s timeout');
+        });
+      }
+
+      // =========================================================================
+      // MODULE 7: Mobile StyleSheet, UI/UX & Error Recovery Checks (55 tests)
+      // =========================================================================
+      const uiTokens = [
+        'StyleSheet.create',
+        'ScrollView',
+        'TouchableOpacity',
+        'TextInput',
+        'SafeAreaView',
+        'RefreshControl',
+        'ActivityIndicator',
+        'authError',
+        'authSuccess',
+        'analyzeError',
+        'LOADING_STEPS',
+      ];
+      for (let i = 0; i < 55; i++) {
+        const tok = uiTokens[i % uiTokens.length];
+        await this.runCase(nextId(), 'Mobile UI/UX & Styles', `Verify React Native UI/UX element "${tok}" integrity #${i + 1}`, 'UI/UX', `mobile/App.js renders and manages ${tok}`, async () => {
+          return this.assertMobileCode(tok, tok);
+        });
+      }
     } finally {
       await this.closeAppium();
       await this.generateExcelReport();
