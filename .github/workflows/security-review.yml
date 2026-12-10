@@ -58,7 +58,10 @@ jobs:
           if [ -f "backend/requirements.txt" ]; then
             pip install -r backend/requirements.txt
           fi
-          pip install openpyxl httpx semgrep pip-audit
+          pip install openpyxl httpx
+          # Isolate CLI scanners so their pins never conflict with backend dependencies
+          python -m venv /tmp/sec-tools-venv
+          /tmp/sec-tools-venv/bin/pip install --upgrade pip semgrep pip-audit
 
       - name: Install Frontend Dependencies (for npm audit)
         if: hashFiles('frontend/package.json') != ''
@@ -70,7 +73,7 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p "Vulnerability Test Results/raw"
-          semgrep scan --config auto --json --output "Vulnerability Test Results/raw/semgrep.json" backend/ || true
+          /tmp/sec-tools-venv/bin/semgrep scan --config auto --json --output "Vulnerability Test Results/raw/semgrep.json" backend/ || true
 
       - name: Run Trivy Vulnerability & Misconfiguration Scan
         uses: aquasecurity/trivy-action@v0.35.0
@@ -97,7 +100,7 @@ jobs:
         run: |
           mkdir -p "Vulnerability Test Results/raw"
           if [ -f "backend/requirements.txt" ]; then
-            pip-audit -r backend/requirements.txt --format json -o "Vulnerability Test Results/raw/pip-audit.json" || true
+            /tmp/sec-tools-venv/bin/pip-audit -r backend/requirements.txt --format json -o "Vulnerability Test Results/raw/pip-audit.json" || true
           fi
 
       - name: Start Backend Server & Run Non-Destructive DAST + Report Generator
