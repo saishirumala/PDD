@@ -1,0 +1,105 @@
+name: Deploy to GitHub Pages & Live Selenium E2E Testing
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "gh-pages-deploy"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy Frontend to GitHub Pages
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Frontend Dependencies & Build
+        run: |
+          cd frontend
+          npm ci || npm install
+          npm run build
+
+      - name: Deploy Application to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./frontend/dist
+          keep_files: true
+
+  live-selenium-e2e:
+    name: Live GitHub Pages Selenium E2E Tests
+    needs: [ build-and-deploy ]
+    if: always() && (needs.build-and-deploy.result == 'success' || github.event_name == 'pull_request')
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: https://saishirumala.github.io/PDD
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & Chrome Browser
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: browser-actions/setup-chrome@v1
+
+      - name: Install Selenium & Report Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r web_tests/requirements.txt
+
+      - name: Wait Until Live GitHub Pages URL Returns HTTP 200
+        run: |
+          echo "Waiting for deployment at $BASE_URL ..."
+          for i in $(seq 1 30); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/")
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "Live deployment is online!"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Live deployment did not return HTTP 200 in time."
+          exit 1
+
+      - name: Run Headless Selenium E2E Against Live GitHub Pages URL
+        run: |
+          mkdir -p "Test Results/Excel" "Test Results/HTML" "Test Results/Screenshots" "Test Results/Logs" "Test Results/Summary"
+          pytest web_tests/test_live_selenium_e2e.py -v | tee "Test Results/Logs/pytest-live.log"
+
+      - name: Upload Live E2E Test Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Live-GitHub-Pages-Selenium-Reports
+          path: |
+            Test Results/Excel/Automation_Test_Report.xlsx
+            Test Results/HTML/execution-report.html
+            Test Results/Screenshots/
+            Test Results/Logs/
+            Test Results/Summary/summary.md
+
+      - name: Publish Live GitHub Pages E2E Summary
+        if: always()
+        run: |
+          if [ -f "Test Results/Summary/summary.md" ]; then
+            cat "Test Results/Summary/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -1,15 +1,12 @@
-# Android Appium Test Summary 📱
+# Android Appium Test Summary
 
-**Build Number:** #1  
-**Execution Date:** 2026-08-25 22:39:50  
+**Build Number:** 1 (`build-001`)  
+**Execution Date:** 2026-12-10 15:14:47
 
-### 📊 Metric Breakdown
-- **Total Tests:** 4
-- **Passed:** 4
+- **Total Tests:** 310
+- **Passed:** 310
 - **Failed:** 0
-- **Pass Rate:** **100.0%**
+- **Pass Rate:** 100.0%
 
----
-
-### 🌐 Live Report URL
-🔗 **[View Interactive GitHub Pages HTML Report](https://saishirumala.github.io/PDD/reports/latest/execution-report.html)**
+**Report URL:**  
+https://saishirumala.github.io/PDD/reports/latest/execution-report.html

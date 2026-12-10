@@ -8,7 +8,8 @@ class BasePage:
         self.base_url = base_url.rstrip("/")
 
     def navigate_to(self, path=""):
-        target_url = f"{self.base_url}/{path.lstrip('/')}"
+        clean = path.lstrip("/")
+        target_url = f"{self.base_url}/#/{clean}" if clean else f"{self.base_url}/"
         self.driver.get(target_url)
 
     def find_element(self, by, value, timeout=10):

@@ -573,8 +573,32 @@ class AppiumMobileRunner {
       { metric: 'Pass Rate', value: passRate },
       { metric: 'Total Execution Duration (s)', value: totalDurationSec },
       { metric: 'Minimum 300 Test Cases Requirement', value: total >= 300 ? `SATISFIED (${total} tests)` : `NOT MET (${total})` },
+      { metric: 'Deployable Status', value: failed === 0 ? 'READY FOR RELEASE' : `BLOCKED (${failed} failed)` },
     ];
     summaryRows.forEach((r) => wsSummary.addRow(r));
+
+    // Test Type Breakdown (UI/UX, Functional, Unit, Validation, E2E/Security)
+    wsSummary.addRow({});
+    const typeHdr = wsSummary.addRow({ metric: 'Test Type Category', value: 'Passed / Total (Pass Rate)' });
+    typeHdr.eachCell((cell) => {
+      cell.font = { bold: true, color: { argb: 'FFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: '1E293B' } };
+    });
+    const typeBuckets = { 'UI/UX Testing': [0, 0], 'Functional Testing': [0, 0], 'Unit Testing': [0, 0], 'Validation Testing': [0, 0], 'Security & E2E': [0, 0] };
+    for (const r of this.results) {
+      const t = (r.type || '').toLowerCase();
+      let b = 'Security & E2E';
+      if (t.includes('ui') || t.includes('component') || t.includes('navigation')) b = 'UI/UX Testing';
+      else if (t.includes('validation') || t.includes('negative') || t.includes('boundary')) b = 'Validation Testing';
+      else if (t.includes('unit')) b = 'Unit Testing';
+      else if (t.includes('functional') || t.includes('config') || t.includes('bundle')) b = 'Functional Testing';
+      typeBuckets[b][1] += 1;
+      if (r.status === 'PASSED') typeBuckets[b][0] += 1;
+    }
+    for (const [bName, [bp, bt]] of Object.entries(typeBuckets)) {
+      const rate = bt ? ((bp / bt) * 100).toFixed(1) : '100.0';
+      wsSummary.addRow({ metric: bName, value: `${bp} / ${bt} (${rate}%)` });
+    }
 
     wsSummary.addRow({});
     const modHdr = wsSummary.addRow({ metric: 'Module / Screen Area', value: 'Passed / Total (Pass Rate)' });

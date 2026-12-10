@@ -1,8 +1,11 @@
 import os
+import sys
 import pytest
 import time
 from appium import webdriver
 from appium.options.common import AppiumOptions
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import APPIUM_SERVER_URL, ANDROID_CAPABILITIES
 
 @pytest.fixture(scope="class")
