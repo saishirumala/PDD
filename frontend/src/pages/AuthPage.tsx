@@ -16,6 +16,8 @@ const AuthPage: React.FC = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
+  const [requestingReset, setRequestingReset] = useState(false);
   
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -42,6 +44,27 @@ const AuthPage: React.FC = () => {
     setSuccessMsg(null);
     setPassword('');
     setConfirmPassword('');
+    setResetToken('');
+  };
+
+  const handleRequestResetToken = async () => {
+    setError(null);
+    setSuccessMsg(null);
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setError("Please enter your email address first.");
+      return;
+    }
+    setRequestingReset(true);
+    try {
+      const res = await api.post('/api/auth/forgot-password', { email: cleanEmail });
+      setSuccessMsg(res.data?.message || "Verification token requested.");
+    } catch (err: any) {
+      const detail = err.response?.data?.detail;
+      setError(typeof detail === 'string' ? detail : "Unable to request reset verification token.");
+    } finally {
+      setRequestingReset(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -57,12 +80,16 @@ const AuthPage: React.FC = () => {
 
     // Password reset handling
     if (mode === 'reset') {
+      if (!resetToken.trim() || resetToken.trim().length < 10) {
+        setError("Please enter a valid password reset verification token.");
+        return;
+      }
       if (!password) {
         setError("Please enter a new password.");
         return;
       }
-      if (password.length < 6) {
-        setError("Password must be at least 6 characters long.");
+      if (password.length < 8) {
+        setError("Password must be at least 8 characters long.");
         return;
       }
       if (password !== confirmPassword) {
@@ -74,17 +101,19 @@ const AuthPage: React.FC = () => {
       try {
         const res = await api.post('/api/auth/reset-password', {
           email: cleanEmail,
+          reset_token: resetToken.trim(),
           new_password: password
         });
         setSuccessMsg(res.data?.message || "Password updated successfully! You can now sign in.");
         setPassword('');
         setConfirmPassword('');
+        setResetToken('');
         setTimeout(() => {
           switchMode('signin');
         }, 2000);
       } catch (err: any) {
         const detail = err.response?.data?.detail;
-        setError(typeof detail === 'string' ? detail : "Failed to reset password. Please check the email address.");
+        setError(typeof detail === 'string' ? detail : "Failed to reset password. Please check your verification token.");
       } finally {
         setResetSubmitting(false);
       }
@@ -256,6 +285,30 @@ const AuthPage: React.FC = () => {
               required
             />
           </div>
+
+          {mode === 'reset' && (
+            <div className="space-y-1">
+              <div className="flex justify-between items-center">
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Verification Token</label>
+                <button
+                  type="button"
+                  onClick={handleRequestResetToken}
+                  disabled={requestingReset}
+                  className="text-xs font-semibold text-brand-600 hover:text-brand-700 hover:underline transition-colors"
+                >
+                  {requestingReset ? 'Sending...' : 'Request Reset Token'}
+                </button>
+              </div>
+              <input
+                type="text"
+                value={resetToken}
+                onChange={(e) => setResetToken(e.target.value)}
+                placeholder="Paste your signed reset token"
+                className="form-input"
+                required
+              />
+            </div>
+          )}
 
           <div className="space-y-1">
             <div className="flex justify-between items-center">

@@ -33,9 +33,17 @@ class UserLogin(BaseModel):
     email: EmailStr
     password: str
 
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
 class PasswordResetRequest(BaseModel):
     email: EmailStr
-    new_password: str = Field(..., min_length=6, description="New account password (min 6 characters)")
+    reset_token: str = Field(..., min_length=10, description="Signed password reset verification token")
+    new_password: str = Field(..., min_length=8, max_length=128, description="New account password (min 8 characters)")
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(..., min_length=8, max_length=128, description="New account password (min 8 characters)")
 
 class UserGoalUpdate(BaseModel):
     name: Optional[str] = None

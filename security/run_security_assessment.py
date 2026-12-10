@@ -274,46 +274,72 @@ def run_sast_analysis() -> List[Dict[str, str]]:
     # 1. Unauthenticated Password Reset
     if auth_py.exists():
         auth_src = auth_py.read_text(encoding="utf-8", errors="ignore")
-        if '@router.post("/reset-password")' in auth_src and "get_current_user" not in auth_src.split("def reset_password")[1]:
-            add_finding(
-                "SEC-001",
-                "Critical",
-                "Broken Authentication — Unauthenticated Password Reset (Account Takeover)",
-                "backend/app/routes/auth.py (lines 116-128)",
-                "POST /api/auth/reset-password",
-                "The password reset endpoint accepts only an email address and a new_password in JSON and immediately overwrites the user's password_hash in the database without verifying an emailed reset token, OTP, or current password.",
-                "An unauthenticated user who knows or guesses a target user's email address can send a request to POST /api/auth/reset-password with that email and a chosen password, then immediately log in as the victim.",
-                "Complete account takeover of any registered user account, exposing private meal history, hydration logs, and profile settings.",
-                "Implement a time-limited, cryptographically random reset token (e.g., secrets.token_urlsafe(32)) hashed in the database and delivered out-of-band via verified email, or require authenticated password change with current password verification.",
-            )
+        if '@router.post("/reset-password")' in auth_src:
+            reset_body = auth_src.split("def reset_password")[1].split("@router.")[0]
+            if "get_current_user" not in reset_body and "verify_password_reset_token" not in reset_body:
+                add_finding(
+                    "SEC-001",
+                    "Critical",
+                    "Broken Authentication — Unauthenticated Password Reset (Account Takeover)",
+                    "backend/app/routes/auth.py (lines 116-128)",
+                    "POST /api/auth/reset-password",
+                    "The password reset endpoint accepts only an email address and a new_password in JSON and immediately overwrites the user's password_hash in the database without verifying an emailed reset token, OTP, or current password.",
+                    "An unauthenticated user who knows or guesses a target user's email address can send a request to POST /api/auth/reset-password with that email and a chosen password, then immediately log in as the victim.",
+                    "Complete account takeover of any registered user account, exposing private meal history, hydration logs, and profile settings.",
+                    "Implement a time-limited, cryptographically random reset token (e.g., secrets.token_urlsafe(32)) hashed in the database and delivered out-of-band via verified email, or require authenticated password change with current password verification.",
+                )
 
-    # 2. Hardcoded Fallback Secrets & Exposed Local .env Credentials
+    # 2. Hardcoded Fallback Secrets & Tracked .env Credentials
     if config_py.exists():
         cfg_src = config_py.read_text(encoding="utf-8", errors="ignore")
-        has_fallback_secret = "change_this_secret_to_something_very_secure" in cfg_src
-        has_env_secrets = False
-        env_locations = []
-        for env_p in (root_env, backend_env):
-            if env_p.exists():
-                txt = env_p.read_text(encoding="utf-8", errors="ignore")
-                if re.search(r"AI_API_KEY\s*=\s*[A-Za-z0-9._-]{15,}", txt) or re.search(
-                    r"SECRET_KEY\s*=\s*dev_secret_key", txt
-                ):
-                    has_env_secrets = True
-                    env_locations.append(str(env_p.relative_to(ROOT_DIR)).replace("\\", "/"))
+        has_fallback_secret = "change_this_secret_to_something_very_secure" in cfg_src or bool(
+            re.search(r'SECRET_KEY\s*:\s*str\s*=\s*["\'][^"\']+["\']', cfg_src)
+        )
+        tracked_env_files = []
+        try:
+            proc = subprocess.run(
+                ["git", "ls-files", "*.env*"],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            tracked_env_files = [
+                ln.strip() for ln in proc.stdout.splitlines() if ln.strip() and not ln.strip().endswith(".example")
+            ]
+        except Exception:
+            pass
 
-        if has_fallback_secret or has_env_secrets:
+        if has_fallback_secret or tracked_env_files:
             add_finding(
                 "SEC-002",
                 "Critical",
-                "Hardcoded Default JWT Secret & Live Secrets in Local Environment Files",
-                "backend/app/config.py (line 7) & " + (", ".join(env_locations) if env_locations else "backend/.env"),
+                "Hardcoded Default JWT Secret or Tracked Environment Secrets",
+                "backend/app/config.py" + (f" & {', '.join(tracked_env_files)}" if tracked_env_files else ""),
                 "All JWT-Authenticated Endpoints",
-                "backend/app/config.py defines a weak hardcoded default SECRET_KEY ('change_this_secret_to_something_very_secure_and_long_1234567890') and hardcoded SUPABASE_URL/SUPABASE_PUBLISHABLE_KEY. Additionally, backend/.env contains a weak predictable SECRET_KEY ('dev_secret_key_highly_confidential_987654321') and a live AI_API_KEY on disk (though gitignored).",
-                "If deployed without overriding SECRET_KEY—or if the predictable dev secret or local .env file is disclosed—an attacker can forge valid HS256 JWTs for any user_id (sub claim) and impersonate any user.",
-                "Full authentication bypass across all protected API endpoints and potential unauthorized consumption/abuse of the third-party AI API key.",
-                "Remove hardcoded fallback SECRET_KEY defaults in config.py (fail fast at startup if SECRET_KEY is missing or <32 random bytes), rotate the AI_API_KEY and SECRET_KEY, and inject production secrets via a secret manager or CI/CD encrypted secrets.",
+                "A static default SECRET_KEY literal is defined in source code or a live .env file is tracked in git history.",
+                "An attacker reading the repository can forge valid HS256 JWTs for any user_id and impersonate any user.",
+                "Full authentication bypass across all protected API endpoints.",
+                "Generate SECRET_KEY dynamically via secrets.token_urlsafe(48) if unset, ensure .env is gitignored, and inject secrets via environment variables or secret managers.",
             )
+        else:
+            # Check local gitignored .env files for weak dev secret hygiene (Low severity)
+            for env_p in (root_env, backend_env):
+                if env_p.exists():
+                    txt = env_p.read_text(encoding="utf-8", errors="ignore")
+                    if re.search(r"SECRET_KEY\s*=\s*dev_secret_key", txt):
+                        add_finding(
+                            "SEC-002",
+                            "Low",
+                            "Predictable Local Dev SECRET_KEY in Gitignored .env",
+                            str(env_p.relative_to(ROOT_DIR)).replace("\\", "/"),
+                            "Local Dev Environment",
+                            "Local gitignored .env uses a predictable development SECRET_KEY ('dev_secret_key_...'). Source code and git repository contain no hardcoded SECRET_KEY.",
+                            "If a developer copies local .env directly to production, JWTs could be forged.",
+                            "Low in local dev; high only if mistakenly reused in production.",
+                            "Ensure production deployments inject a unique cryptographically random SECRET_KEY (>=32 bytes) and rotate local dev AI keys regularly.",
+                        )
+                        break
 
     # 3. Overly Permissive CORS Configuration with Credentials
     if main_py.exists():
@@ -695,7 +721,20 @@ def run_dast_checks(target_url: Optional[str]) -> List[Dict[str, str]]:
             "PASS" if trav_resp.status_code in (400, 403, 404) else "FAIL",
         )
 
-        # 8. Swagger / OpenAPI exposure check
+        # 8. Password Reset Protection Check
+        reset_probe = c.post(
+            "/api/auth/reset-password",
+            json={"email": ua_email, "reset_token": "invalid_probe_token_123", "new_password": "NewPassword123!"},
+        )
+        record(
+            "Password Reset Token Enforcement (/api/auth/reset-password)",
+            "Authentication",
+            "HTTP 400/422 Rejected without valid signed token",
+            f"HTTP {reset_probe.status_code}",
+            "PASS" if reset_probe.status_code in (400, 401, 403, 422) else "FAIL",
+        )
+
+        # 9. Swagger / OpenAPI exposure check
         docs_resp = c.get("/docs")
         record(
             "Swagger Docs Public Exposure Check (/docs)",

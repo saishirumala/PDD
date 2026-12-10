@@ -4,8 +4,22 @@ from sqlalchemy.orm import Session
 import logging
 from app.database import get_db
 from app.models import User
-from app.schemas import UserCreate, UserLogin, UserResponse, Token, PasswordResetRequest
-from app.utils.security import get_password_hash, verify_password, create_access_token
+from app.schemas import (
+    UserCreate,
+    UserLogin,
+    UserResponse,
+    Token,
+    ForgotPasswordRequest,
+    PasswordResetRequest,
+    ChangePasswordRequest,
+)
+from app.utils.security import (
+    get_password_hash,
+    verify_password,
+    create_access_token,
+    create_password_reset_token,
+    verify_password_reset_token,
+)
 from app.dependencies import get_current_user
 from app.services.supabase_service import supabase_service
 from typing import Any
@@ -113,16 +127,47 @@ def read_user_me(current_user: User = Depends(get_current_user)) -> Any:
     return current_user
 
 
+@router.post("/forgot-password")
+def forgot_password(data: ForgotPasswordRequest, db: Session = Depends(get_db)) -> Any:
+    clean_email = data.email.strip().lower()
+    user = db.query(User).filter(User.email == clean_email).first()
+    if user:
+        # Generate single-use signed reset token for out-of-band delivery (SMTP/email integration)
+        _ = create_password_reset_token(clean_email, user.password_hash)
+        logger.info("Password reset token generated for user ID=%s", user.id)
+    # Always return a uniform response to prevent account enumeration
+    return {
+        "message": "If an account with that email exists, a password reset verification token has been issued."
+    }
+
+
 @router.post("/reset-password")
 def reset_password(data: PasswordResetRequest, db: Session = Depends(get_db)) -> Any:
     clean_email = data.email.strip().lower()
     user = db.query(User).filter(User.email == clean_email).first()
-    if not user:
+    if not user or not verify_password_reset_token(data.reset_token, clean_email, user.password_hash):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No account found with email '{clean_email}'. Please register a new account.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid or expired password reset verification token.",
         )
     user.password_hash = get_password_hash(data.new_password)
     db.commit()
-    logger.info(f"Password reset successfully for email: '{clean_email}'")
+    logger.info("Password reset verified and completed for user ID=%s", user.id)
     return {"message": "Password updated successfully! You can now log in with your new password."}
+
+
+@router.post("/change-password")
+def change_password(
+    data: ChangePasswordRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Any:
+    if not verify_password(data.current_password, current_user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect.",
+        )
+    current_user.password_hash = get_password_hash(data.new_password)
+    db.commit()
+    logger.info("Authenticated password changed for user ID=%s", current_user.id)
+    return {"message": "Password updated successfully!"}

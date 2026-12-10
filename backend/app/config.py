@@ -1,10 +1,13 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
 import os
+import secrets
+
 
 class Settings(BaseSettings):
     PORT: int = 8000
-    SECRET_KEY: str = "change_this_secret_to_something_very_secure_and_long_1234567890"
+    SECRET_KEY: str = Field(default_factory=lambda: secrets.token_urlsafe(48))
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
     DATABASE_URL: str = "sqlite:///./nutriguide.db"
     AI_API_KEY: Optional[str] = None
@@ -13,9 +16,9 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "uploads"
     MAX_UPLOAD_SIZE_MB: int = 5
 
-    # Supabase Configuration
-    SUPABASE_URL: Optional[str] = "https://nnwovklgbgmdoemymkyy.supabase.co"
-    SUPABASE_PUBLISHABLE_KEY: Optional[str] = "sb_publishable_kJDTDsyMSbqvd1-uqAo8cQ_3n-qFzcs"
+    # Supabase Configuration (loaded from environment / .env)
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_PUBLISHABLE_KEY: Optional[str] = None
     SUPABASE_SECRET_KEY: Optional[str] = None
     SUPABASE_JWKS_URL: Optional[str] = None
     SUPABASE_DB_URL: Optional[str] = None

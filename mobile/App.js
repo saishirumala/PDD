@@ -107,6 +107,7 @@ export default function App() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [resetToken, setResetToken] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState(null);
@@ -233,8 +234,12 @@ export default function App() {
     }
 
     if (authMode === 'reset') {
-      if (!password || password.length < 6) {
-        setAuthError('New password must be at least 6 characters.');
+      if (!resetToken.trim() || resetToken.trim().length < 10) {
+        setAuthError('Please enter a valid password reset verification token.');
+        return;
+      }
+      if (!password || password.length < 8) {
+        setAuthError('New password must be at least 8 characters.');
         return;
       }
       if (password !== confirmPassword) {
@@ -245,15 +250,17 @@ export default function App() {
       try {
         const res = await api.post('/auth/reset-password', {
           email: cleanEmail,
+          reset_token: resetToken.trim(),
           new_password: password,
         });
-        setAuthSuccess(res.data?.detail || 'Password reset successfully! You can now sign in.');
+        setAuthSuccess(res.data?.message || res.data?.detail || 'Password reset successfully! You can now sign in.');
         setAuthMode('signin');
         setPassword('');
         setConfirmPassword('');
+        setResetToken('');
       } catch (err) {
         const detail = err.response?.data?.detail;
-        setAuthError(typeof detail === 'string' ? detail : 'Failed to reset password. Please verify the email.');
+        setAuthError(typeof detail === 'string' ? detail : 'Failed to reset password. Please check your verification token.');
       } finally {
         setAuthSubmitting(false);
       }
@@ -698,6 +705,40 @@ export default function App() {
                   </TouchableOpacity>
                 </View>
               </View>
+
+              {authMode === 'reset' && (
+                <View style={styles.inputGroup}>
+                  <View style={styles.labelRow}>
+                    <Text style={styles.inputLabel}>Verification Token</Text>
+                    <TouchableOpacity
+                      onPress={async () => {
+                        setAuthError(null);
+                        setAuthSuccess(null);
+                        const cleanEmail = email.trim().toLowerCase();
+                        if (!cleanEmail) {
+                          setAuthError('Please enter your email address first.');
+                          return;
+                        }
+                        try {
+                          const r = await api.post('/auth/forgot-password', { email: cleanEmail });
+                          setAuthSuccess(r.data?.message || 'Verification token requested.');
+                        } catch (e) {
+                          setAuthError('Unable to request reset verification token.');
+                        }
+                      }}
+                    >
+                      <Text style={styles.forgotLink}>Request Token</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Paste signed reset token"
+                    value={resetToken}
+                    onChangeText={setResetToken}
+                    autoCapitalize="none"
+                  />
+                </View>
+              )}
 
               {(authMode === 'signup' || authMode === 'reset') && (
                 <View style={styles.inputGroup}>
